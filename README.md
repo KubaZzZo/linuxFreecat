@@ -1,0 +1,122 @@
+# FreeCat Linux · 自由猫
+
+适用于 Linux 桌面的非官方自由猫客户端。使用 C++17 和 GTK 3 构建，调用 [Mihomo](https://github.com/MetaCubeX/mihomo) 管理代理。可在原生窗口中登录账号、查看套餐、选择节点和切换系统代理。
+
+**[下载 v1.3.0 · amd64 安装包](https://github.com/KubaZzZo/linuxFreecat/releases/download/v1.3.0/freecat_1.3.0_amd64.deb)** · [全部版本](https://github.com/KubaZzZo/linuxFreecat/releases) · [反馈问题](https://github.com/KubaZzZo/linuxFreecat/issues)
+
+![浅色模式下的客户端概览](docs/overview.png)
+
+<details>
+<summary>查看深色模式</summary>
+
+![深色模式下的客户端概览](docs/dark.png)
+
+</details>
+
+截图使用示例账号、模拟套餐与流量数据。项目不提供账号、订阅或代理节点。
+
+## 安装
+
+当前预编译包面向 **Ubuntu 24.04 及以上的 amd64 桌面**。请先用 `dpkg --print-architecture` 确认架构。其他发行版或 ARM64 设备可参考[源码构建](#源码构建)。
+
+下载 [安装包](https://github.com/KubaZzZo/linuxFreecat/releases/download/v1.3.0/freecat_1.3.0_amd64.deb) 和 [SHA256SUMS](https://github.com/KubaZzZo/linuxFreecat/releases/download/v1.3.0/SHA256SUMS) 到同一目录，执行以下命令。校验结果应显示 `OK` 或“成功”。
+
+```sh
+sha256sum -c SHA256SUMS && sudo apt install ./freecat_1.3.0_amd64.deb
+```
+
+安装后从应用菜单打开 **自由猫 FreeCat**，或在终端以普通用户运行 `freecat`。首次使用需要联网获取网关、订阅、内核和规则库。
+
+## 快速上手
+
+1. 使用已有账号登录，等待订阅同步和内核启动。
+2. 在「节点」中选择策略组并测速，点选想使用的节点。
+3. 回到「概览」，选择规则或全局模式，点击「一键连接」。需要后台运行时，点击「收至托盘」。
+4. 用完后点击「断开连接」，或者从托盘菜单退出程序。
+
+## 功能一览
+
+| 页面 | 可用操作 |
+| --- | --- |
+| 概览 | 查看套餐用量、到期日和最近 60 秒的网速，切换系统代理、TUN 和代理模式 |
+| 节点 | 搜索节点、查看协议、单点或整组测速、按延迟排序 |
+| 设置 | 调整网络端口与主题，管理网关，独立更新内核和 Geo 数据 |
+| 日志 | 筛选、搜索、暂停滚动及复制客户端事件 |
+
+## 使用注意事项
+
+- 登录后同步订阅并启动 Mihomo。优先使用 PATH 中的 mihomo，其次使用当前用户数据目录里的内核。缺少时自动从 GitHub 下载官方 v1.19.35，核验压缩包 SHA-256 后解压。首次下载还需要访问 MetaCubeX 的四个 Geo 资源。桌面包不包含内核或规则库。
+- 再次打开会恢复登录态并同步订阅。点击启动内核，再按需开启系统代理。概览页的模式、系统代理与 TUN 会立即应用。端口或局域网设置需在设置页点击「应用」。开启局域网会开放未认证代理，仅在可信网络使用。策略组支持测速，选择器组可以切换节点。
+- 默认混合端口 7890。Mihomo 的控制器仅监听 127.0.0.1:9090，使用随机密钥。界面直接调用内核 API，无需浏览器。关闭窗口会停止由本程序启动的内核并关闭由本程序开启的系统代理。不会恢复之前的自定义代理设置。GNOME 需要 gsettings，KDE 需要 kwriteconfig5 或 kwriteconfig6。
+- 使用 COS 公布的 HTTPS 域名及原始订阅地址，不跳过证书检查。遇到访问控制拒绝时请联系服务商。默认 24 小时刷新，可由订阅响应调整。密码只在当前进程中用于 401 重登一次，重启后登录失效请退出账号再登录。
+- 沿用 XDG 路径 ~/.config/freecat-linux 和 ~/.local/share/freecat-linux。登录令牌和订阅包含敏感信息，请勿分享。退出账号会移除令牌及两份订阅 YAML。
+- TUN 默认关闭。需要 /dev/net/tun 和管理员授予内核 cap_net_admin 能力。只对已核验、限制可执行用户的受信任内核授权。若管理员将其安装在 /usr/local/bin/mihomo，可执行 sudo setcap cap_net_admin,cap_net_bind_service=+ep /usr/local/bin/mihomo。请勿用 root 启动图形界面。
+
+## 一键连接、流量与托盘
+
+- 一键连接沿用当前模式和节点。需要时同步订阅并启动 Mihomo，再打开系统代理。如果已设置 TUN，沿用 TUN。断开会停止内核并关闭本程序开启的系统代理。连接状态只表示本地转发已启用，直连模式仍然直连。
+- 实时曲线每约 2 秒采样一次，展示最近 60 秒的上传和下载速率，两条线共用自动缩放的纵轴。停止内核后清空曲线。
+- 支持 AppIndicator 的桌面会显示托盘图标，可在菜单中显示窗口、连接、断开或退出。「收至托盘」保持后台运行，右上角窗口关闭按钮仍会退出。无托盘支持时「收起」最小化窗口。部分 GNOME 桌面需要启用 AppIndicator 扩展。
+- 中文使用 Noto Sans CJK SC。Debian 包依赖 fonts-noto-cjk、libayatana-appindicator3-1 和 libcairo2。
+
+## 桌面界面
+
+- 概览页显示当前策略组的选中项、套餐用量及到期时间。点击延迟触发测速，概览每 15 秒读取一次内核已有的延迟记录。点击端口复制终端命令。
+- 节点页按名称搜索，支持按延迟升序排列。点击延迟测单个节点，点击可选择的节点名称切换。自动策略组由内核决定选中项。
+- 设置页可保存协议字段和主题偏好，默认跟随 GTK 主题。登录信息只应发送给可信服务。
+- 日志页保留最近 500 条客户端事件，仅保存在本次会话中。暂停时仍记录新事件，复制使用当前筛选条件。
+
+## 上游提示与更新
+
+启动时从 COS 读取 UpdateUrl，在后台检查一次。远端版本不同于基线时显示可关闭的文字横幅。检查失败静默忽略，关闭横幅只影响本次运行。客户端不会自动安装上游客户端。
+
+关闭程序后编辑 ~/.config/freecat-linux/settings.json（若设置了 XDG_CONFIG_HOME 则使用该目录）。保留已有字段，修改后重新启动。首次运行会补齐以下默认值。
+
+```json
+{
+  "protocol_baseline": "3.1.0",
+  "cos_config_url": "https://flmain-1326556767.cos.ap-guangzhou.myqcloud.com/ConFigOss.json",
+  "custom_hosts": [],
+  "subscribe_user_agent": "FlClash",
+  "component_update_days": 0
+}
+```
+
+- custom_hosts 是服务方授权的 HTTPS 网关域名数组。按顺序优先检查，再使用 COS 列表。网关会收到登录信息或令牌，请只使用可信地址。始终验证证书，收到访问拒绝不会绕过拦截。subscribe_user_agent 仅用于订阅下载。
+- 「更新内核」检查 MetaCubeX/mihomo 最新稳定版，校验官方 SHA-256 和版本号。有本地配置时运行内核配置检查。内核更新成功后优先使用用户数据目录中的托管版本，不改系统 PATH 下的文件。新文件不会继承 TUN 授权，使用前请核查权限。
+- 「更新规则库」从 MetaCubeX/meta-rules-dat 的 latest 标签检查四份 SHA-256，变更文件全部通过验证后才替换。内核及规则库均在下次启动内核时生效。内核运行时下载优先使用本地混合端口，连接失败时使用默认网络。
+- 定期更新默认关闭。勾选后按 7 天检查，可通过 component_update_days 设置 1 至 365 天，0 为关闭。仅在客户端运行时生效，首次开启且没有成功记录时立即检查。两类组件分别计时，失败一小时后重试。GitHub API 限流时可稍后手动重试。
+
+## 常见问题
+
+- **没有托盘图标**：检查桌面是否支持 AppIndicator。没有托盘时「收起」会最小化窗口。
+- **连接失败**：先检查本地端口是否已被占用，再查看「日志」。如果 GitHub 下载受限，请确认网络可达后重试。
+- **提交问题**：请附上发行版、桌面环境、客户端版本和复现步骤。截图与日志请先遮盖邮箱、令牌、订阅链接及节点信息，切勿上传账号文件或完整配置。
+
+## 源码构建
+
+支持 Linux x86_64 和 aarch64。GTK 提供桌面控件，libcurl 负责 HTTPS，libyaml 和 json-c 解析配置及接口响应。
+
+```sh
+sudo apt install build-essential pkg-config libgtk-3-dev libayatana-appindicator3-dev libcairo2-dev fonts-noto-cjk libcurl4-openssl-dev libyaml-dev libjson-c-dev
+make freecat tests
+./tests
+./freecat
+# 可选，构建 Debian 包
+sh package.sh
+```
+
+## 隔离集成测试
+
+需联网下载内核与 Geo 数据，或预先放在测试数据目录下。窗口测试需要 xvfb、xauth、dbus-run-session 和中文字体。下列命令只在子 shell 中切换 XDG 目录。
+
+```sh
+make tests ui-check
+(
+  export FREECAT_TEST_HOME="$(mktemp -d)"
+  export XDG_CONFIG_HOME="$FREECAT_TEST_HOME" XDG_DATA_HOME="$FREECAT_TEST_HOME"
+  ./tests --core && GDK_BACKEND=x11 dbus-run-session -- xvfb-run -a ./ui-check
+)
+```
+
+测试使用本地直连组、示例套餐和模拟曲线数据，生成 login-check.png 和 panel-check.png，不登录真实账号。

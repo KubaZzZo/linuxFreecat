@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=FreeCat
+Name[zh_CN]=自由猫 FreeCat
+Comment=Manage Mihomo subscriptions and network proxies
+Comment[zh_CN]=管理订阅、代理节点及系统代理
+Exec=freecat
+Icon=freecat
+Terminal=false
+Categories=Network;GTK;
+StartupWMClass=Freecat
