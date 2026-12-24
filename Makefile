@@ -10,8 +10,23 @@ CPPFLAGS += $(shell pkg-config --cflags $(PKGS))
 LDLIBS += $(shell pkg-config --libs $(PKGS))
 endif
 
-ui-check: freecat.cpp theme.hpp
-freecat ui-check: theme.hpp traffic.hpp
+CPPFLAGS += -Isrc
 .DEFAULT_GOAL := freecat
-freecat ui-check tests: %: %.cpp client.hpp profile.hpp io.hpp updates.hpp
+.PHONY: freecat tests ui-check package
+
+freecat: build/freecat
+tests: build/tests
+ui-check: build/ui-check
+package: build/freecat
+	sh scripts/package.sh
+
+build:
+	mkdir -p $@
+
+headers := $(wildcard src/*.hpp)
+build/freecat: src/freecat.cpp $(headers) | build
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< $(LDLIBS) -o $@
+
+build/ui-check: src/freecat.cpp
+build/tests build/ui-check: build/%: tests/%.cpp $(headers) | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< $(LDLIBS) -o $@

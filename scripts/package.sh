@@ -1,14 +1,16 @@
 #!/bin/sh
 set -eu
+cd "$(dirname "$0")/.."
+mkdir -p dist
 arch=$(dpkg --print-architecture)
-out="freecat_1.3.0_${arch}.deb"
+out="dist/freecat_1.3.0_${arch}.deb"
 stage=$(mktemp -d)
 chmod 755 "$stage"
 trap 'rm -rf -- "$stage"' EXIT
-install -Dm755 freecat "$stage/usr/bin/freecat"
+install -Dm755 build/freecat "$stage/usr/bin/freecat"
 strip "$stage/usr/bin/freecat"
-install -Dm644 freecat.desktop "$stage/usr/share/applications/freecat.desktop"
-install -Dm644 freecat.svg "$stage/usr/share/icons/hicolor/scalable/apps/freecat.svg"
+install -Dm644 assets/freecat.desktop "$stage/usr/share/applications/freecat.desktop"
+install -Dm644 assets/freecat.svg "$stage/usr/share/icons/hicolor/scalable/apps/freecat.svg"
 install -Dm644 README.md "$stage/usr/share/doc/freecat/README.md"
 mkdir "$stage/DEBIAN"
 cat > "$stage/DEBIAN/control" <<EOF
@@ -24,4 +26,4 @@ Description: Native GTK desktop client for FreeCat and Mihomo
 EOF
 dpkg-deb --root-owner-group -Zgzip --build "$stage" "$out"
 dpkg-deb --contents "$out"
-tar czf FreeCat-native-source.tar.gz Makefile *.hpp *.cpp freecat.desktop freecat.svg package.sh README.md
+tar czf dist/FreeCat-native-source.tar.gz Makefile README.md .gitignore src/*.hpp src/freecat.cpp tests/*.cpp assets/freecat.desktop assets/freecat.svg scripts/package.sh docs/overview.png docs/dark.png

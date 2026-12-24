@@ -1187,7 +1187,7 @@ struct Window {
     string logo =
         fs::exists("/usr/share/icons/hicolor/scalable/apps/freecat.svg")
             ? "/usr/share/icons/hicolor/scalable/apps/freecat.svg"
-            : "freecat.svg";
+            : "assets/freecat.svg";
     auto pix =
         gdk_pixbuf_new_from_file_at_scale(logo.c_str(), 32, 32, true, nullptr);
     if (pix) {

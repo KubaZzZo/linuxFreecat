@@ -93,6 +93,16 @@ sha256sum -c SHA256SUMS && sudo apt install ./freecat_1.3.0_amd64.deb
 - **连接失败**：先检查本地端口是否已被占用，再查看「日志」。如果 GitHub 下载受限，请确认网络可达后重试。
 - **提交问题**：请附上发行版、桌面环境、客户端版本和复现步骤。截图与日志请先遮盖邮箱、令牌、订阅链接及节点信息，切勿上传账号文件或完整配置。
 
+## 项目结构
+
+| 目录 | 内容 |
+| --- | --- |
+| [src](src/) | C++ 客户端、GTK 界面、内核管理与组件更新 |
+| [assets](assets/) | 桌面启动项和应用图标 |
+| [tests](tests/) | 单元测试、内核集成测试与窗口测试 |
+| [scripts](scripts/) | Debian 安装包和源码包构建脚本 |
+| [docs](docs/) | 界面截图 |
+
 ## 源码构建
 
 支持 Linux x86_64 和 aarch64。GTK 提供桌面控件，libcurl 负责 HTTPS，libyaml 和 json-c 解析配置及接口响应。
@@ -100,10 +110,10 @@ sha256sum -c SHA256SUMS && sudo apt install ./freecat_1.3.0_amd64.deb
 ```sh
 sudo apt install build-essential pkg-config libgtk-3-dev libayatana-appindicator3-dev libcairo2-dev fonts-noto-cjk libcurl4-openssl-dev libyaml-dev libjson-c-dev
 make freecat tests
-./tests
-./freecat
-# 可选，构建 Debian 包
-sh package.sh
+./build/tests
+./build/freecat
+# 可选，生成 Debian 安装包和源码包，输出到 dist/
+make package
 ```
 
 ## 隔离集成测试
@@ -115,7 +125,7 @@ make tests ui-check
 (
   export FREECAT_TEST_HOME="$(mktemp -d)"
   export XDG_CONFIG_HOME="$FREECAT_TEST_HOME" XDG_DATA_HOME="$FREECAT_TEST_HOME"
-  ./tests --core && GDK_BACKEND=x11 dbus-run-session -- xvfb-run -a ./ui-check
+  ./build/tests --core && GDK_BACKEND=x11 dbus-run-session -- xvfb-run -a ./build/ui-check
 )
 ```
 
