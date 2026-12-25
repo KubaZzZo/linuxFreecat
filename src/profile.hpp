@@ -94,44 +94,123 @@ string runtimeYaml(const string &raw, const Options &o, const string &secret) {
 }
 struct Desktop {
   bool active = false;
+  int currentPort = 0;
+  struct Setting {
+    string schema, key, before, applied;
+  };
+  vector<Setting> changes;
+  string kde;
+  const string absent = "__freecat_missing_proxy_key__";
+  function<string(vector<string>)> execute = command;
+  vector<string> args(const Setting &s, bool write) const {
+    if (kde.empty())
+      return {"gsettings", write ? "set" : "get",
+              "org.gnome.system.proxy" + s.schema, s.key};
+    return {(write ? "kwriteconfig" : "kreadconfig") + kde,
+            "--file",
+            "kioslaverc",
+            "--group",
+            "Proxy Settings",
+            "--key",
+            s.key};
+  }
+  string read(const Setting &s) {
+    auto a = args(s, false);
+    if (!kde.empty())
+      a.insert(a.end(), {"--default", absent});
+    auto v = execute(a);
+    if (!v.empty() && v.back() == '\n')
+      v.pop_back();
+    return v;
+  }
+  void write(const Setting &s, const string &v) {
+    auto a = args(s, true);
+    if (!kde.empty() && v == absent)
+      a.push_back("--delete");
+    else {
+      if (!kde.empty())
+        a.push_back("--");
+      a.push_back(v);
+    }
+    execute(a);
+  }
+  void notify() {
+    if (!kde.empty() && !findBin("dbus-send").empty())
+      execute({"dbus-send", "--session", "--type=signal", "/KIO/Scheduler",
+               "org.kde.KIO.Scheduler.reparseSlaveConfiguration", "string:"});
+  }
+  void restore() {
+    // Release only values still owned by this session. Retry failed keys on
+    // exit.
+    for (auto it = changes.begin(); it != changes.end();) {
+      try {
+        if (read(*it) == it->applied)
+          write(*it, it->before);
+        it = changes.erase(it);
+      } catch (const Error &) {
+        ++it;
+      }
+    }
+    active = !changes.empty();
+    currentPort = 0;
+    notify();
+    if (active)
+      throw Error("部分系统代理设置恢复失败，请检查桌面设置");
+  }
   void set(int port) {
-    string desktop =
-        g_getenv("XDG_CURRENT_DESKTOP") ? g_getenv("XDG_CURRENT_DESKTOP") : "";
-    string ignore =
-        "localhost,127.0.0.0/8,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16";
-    if (desktop.find("KDE") != string::npos) {
-      auto bin =
-          findBin("kwriteconfig6").empty() ? "kwriteconfig5" : "kwriteconfig6";
-      auto write = [&](string k, string v) {
-        command({bin, "--file", "kioslaverc", "--group", "Proxy Settings",
-                 "--key", k, v});
-      };
-      if (port) {
-        for (string s : {"http", "https", "socks"})
-          write(s + "Proxy", string(s == "socks" ? "socks" : "http") +
-                                 "://127.0.0.1 " + to_string(port));
-        write("NoProxyFor", ignore);
-      }
-      write("ProxyType", port ? "1" : "0");
-      active = port;
-      if (!findBin("dbus-send").empty())
-        command({"dbus-send", "--session", "--type=signal", "/KIO/Scheduler",
-                 "org.kde.KIO.Scheduler.reparseSlaveConfiguration", "string:"});
-    } else {
-      auto write = [](string s, string key, string v) {
-        command({"gsettings", "set", "org.gnome.system.proxy" + s, key, v});
-      };
-      if (port) {
-        for (string s : {".http", ".https", ".socks"}) {
-          write(s, "host", "127.0.0.1");
-          write(s, "port", to_string(port));
+    if (!port) {
+      if (active)
+        restore();
+      return;
+    }
+    if (active && currentPort == port)
+      return;
+    if (active) {
+      for (auto &s : changes)
+        if (read(s) != s.applied) {
+          restore();
+          throw Error("系统代理已被修改，已停止接管");
         }
-        write("", "ignore-hosts",
-              "['localhost','127.0.0.0/8','::1','10.0.0.0/8','172.16.0.0/"
-              "12','192.168.0.0/16']");
+      restore();
+    }
+    auto desktop = g_getenv("XDG_CURRENT_DESKTOP");
+    kde = desktop && string(desktop).find("KDE") != string::npos
+              ? (findBin("kwriteconfig6").empty() ? "5" : "6")
+              : "";
+    auto install = [&](string schema, string key, string value) {
+      Setting s{schema, key, "", value};
+      s.before = read(s);
+      if (s.before == value)
+        return;
+      write(s, value);
+      changes.push_back(s);
+    };
+    try {
+      if (!kde.empty()) {
+        for (string s : {"http", "https", "socks"})
+          install("", s + "Proxy",
+                  string(s == "socks" ? "socks" : "http") + "://127.0.0.1 " +
+                      to_string(port));
+        install("", "NoProxyFor",
+                "localhost,127.0.0.0/8,::1,10.0.0.0/8,172.16.0.0/"
+                "12,192.168.0.0/16");
+        install("", "ProxyType", "1");
+      } else {
+        for (string s : {".http", ".https", ".socks"}) {
+          install(s, "host", "'127.0.0.1'");
+          install(s, "port", to_string(port));
+        }
+        install("", "ignore-hosts",
+                "['localhost', '127.0.0.0/8', '::1', '10.0.0.0/8', "
+                "'172.16.0.0/12', '192.168.0.0/16']");
+        install("", "mode", "'manual'");
       }
-      write("", "mode", port ? "manual" : "none");
-      active = port;
+      notify();
+      active = true;
+      currentPort = port;
+    } catch (...) {
+      restore();
+      throw;
     }
   }
 };

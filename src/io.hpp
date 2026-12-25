@@ -136,6 +136,11 @@ int progress(void *, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
   return quitting ? 1 : 0;
 }
 const string local = "http://127.0.0.1:9090";
+struct TransportError : Error {
+  CURLcode code;
+  explicit TransportError(CURLcode c)
+      : Error(string("网络错误 · ") + curl_easy_strerror(c)), code(c) {}
+};
 Response request(string url, string method = "GET", string body = "",
                  string header = "", bool asset = false, string ua = "FlClash",
                  int proxy = 0) {
@@ -189,12 +194,19 @@ Response request(string url, string method = "GET", string body = "",
     curl_easy_setopt(h, CURLOPT_POSTFIELDS, body.c_str());
   curl_easy_setopt(h, CURLOPT_CUSTOMREQUEST, method.c_str());
   auto rc = curl_easy_perform(h);
+  // Only retry idempotent reads interrupted before an HTTP response.
+  if (method == "GET" && !controller && !quitting && r.data.empty() &&
+      rc == CURLE_SSL_CONNECT_ERROR) {
+    this_thread::sleep_for(300ms);
+    curl_easy_setopt(h, CURLOPT_FRESH_CONNECT, 1L);
+    rc = curl_easy_perform(h);
+  }
   long status = 0;
   curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &status);
   curl_slist_free_all(l);
   if (rc && !(r.stream && rc == CURLE_WRITE_ERROR &&
               r.data.find('\n') != string::npos))
-    throw Error(string("网络错误 · ") + curl_easy_strerror(rc));
+    throw TransportError(rc);
   if (status < 200 || status >= 300)
     throw HttpError(status);
   return r;

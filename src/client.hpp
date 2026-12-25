@@ -1,5 +1,7 @@
 #pragma once
 #include "profile.hpp"
+#include "services.hpp"
+#include "session.hpp"
 #include "updates.hpp"
 #include <arpa/inet.h>
 
@@ -12,14 +14,17 @@ struct Client {
   fs::path cfg = fs::path(g_get_user_config_dir()) / "freecat-linux",
            data = fs::path(g_get_user_data_dir()) / "freecat-linux";
   fs::path raw = data / "raw_sub.yaml", run = data / "runtime_config.yaml";
-  string email, jwt, password, host, secret, plan = "尚未同步套餐", binary;
+  string email, jwt, password, host, secret, planName, binary;
   map<string, string> protocols;
   double usedBytes = 0, totalBytes = 0;
   time_t expires = 0, lastRefresh = 0;
-  bool hasPlan = false;
+  bool hasPlan = false, expiryKnown = false;
   double fraction = 0;
   time_t due = 0;
   Options options;
+  bool preferTun = false;
+  bool autoConnect = false;
+  Autostart autostart;
   pid_t pid = 0;
   Desktop desktop;
   map<string, Group> groups;
@@ -28,6 +33,11 @@ struct Client {
   shared_future<string> bootstrap;
   string cos, ua, baseline;
   vector<string> custom;
+  function<Response(string, string, string, string, string)> send =
+      [](string url, string method, string body, string header, string agent) {
+        return request(url, method, body, header, false, agent);
+      };
+  string preferred;
   int interval = 0;
   void persist() {
     J j = settings.get();
@@ -35,6 +45,11 @@ struct Client {
                            json_object_new_string(options.mode.c_str()));
     json_object_object_add(j, "port", json_object_new_int(options.port));
     json_object_object_add(j, "lan", json_object_new_boolean(options.lan));
+    json_object_object_add(j, "prefer_tun", json_object_new_boolean(preferTun));
+    json_object_object_add(j, "auto_connect",
+                           json_object_new_boolean(autoConnect));
+    json_object_object_add(j, "last_gateway",
+                           json_object_new_string(preferred.c_str()));
     json_object_object_add(j, "component_update_days",
                            json_object_new_int(interval));
     save(cfg / "settings.json",
@@ -97,6 +112,9 @@ struct Client {
     if (field(j, "mode"))
       options.mode = val(j, "mode");
     options.lan = num(j, "lan");
+    preferTun = num(j, "prefer_tun");
+    autoConnect = num(j, "auto_connect") == 1;
+    preferred = val(j, "last_gateway");
     interval = clamp<int64_t>(num(j, "component_update_days"), 0, 365);
     persist();
   }
@@ -122,51 +140,68 @@ struct Client {
   }
   static string notice(const string &body, const string &base) {
     auto j = parse(body);
-    string ver = val(j.get(), "version");
+    auto platform = field(field(j.get(), "platforms"), "linux");
+    auto value = [&](const char *k) {
+      auto v = val(platform, k);
+      return v.empty() ? val(j.get(), k) : v;
+    };
+    string ver = value("version");
     if (ver.empty() || ver == base)
       return {};
-    string msg = "上游版本变化 · " + ver + "\n" + val(j.get(), "body") + "\n" +
-                 val(j.get(), "download_url");
+    string msg = "上游版本变化 · " + ver + "\n" + value("body") + "\n" +
+                 value("download_url");
     return g_utf8_validate(msg.c_str(), msg.size(), nullptr) ? msg : "";
   }
-  future<string> monitor() {
+  future<Services> monitor() {
     bootstrap = async(launch::async, loadCos, cos).share();
-    return async(launch::async, [f = bootstrap, b = baseline]() -> string {
+    return async(launch::async, [f = bootstrap, b = baseline]() {
+      Services services;
       try {
         auto j = parse(f.get());
+        services = Services::fromConfig(j.get());
         auto url = val(j.get(), "UpdateUrl");
         if (trusted(url) && !quitting)
-          return notice(request(url).data, b);
+          services.update = notice(request(url).data, b);
       } catch (...) {
       }
-      return {};
+      return services;
     });
   }
-  bool probe(vector<string> hosts) {
+  bool probe(vector<string> hosts, const string &failed) {
+    for (auto &h : hosts)
+      if (!h.empty() && h.back() == '/')
+        h.pop_back();
+    auto last = find(hosts.begin(), hosts.end(), preferred);
+    if (last != hosts.end())
+      rotate(hosts.begin(), last, last + 1);
     for (auto h : hosts) {
       if (quitting)
         break;
-      if (!trusted(h, true))
+      if (h == failed || !trusted(h, true))
         continue;
-      if (h.back() == '/')
-        h.pop_back();
       try {
-        auto probe = parse(request(h + "/api/v1/guest/comm/config").data);
+        auto probe = parse(
+            send(h + "/api/v1/guest/comm/config", "GET", "", "", "FlClash")
+                .data);
         if (json_object_is_type(field(probe.get(), "data"), json_type_object)) {
           host = h;
           return true;
         }
       } catch (HttpError &e) {
-        if (e.status == 567 || e.status == 403)
+        if (e.status == 567 || e.status == 403 || e.status == 401 ||
+            e.status == 429)
+          throw;
+      } catch (TransportError &e) {
+        if (!temporary(e.code))
           throw;
       } catch (Error &) {
       }
     }
     return false;
   }
-  void discover() {
+  void discover(const string &failed = {}) {
     auto first = move(bootstrap);
-    if (probe(custom))
+    if (probe(custom, failed))
       return;
     auto j = parse(first.valid() ? first.get() : loadCos(cos));
     auto hosts = field(j.get(), "hosts");
@@ -175,24 +210,93 @@ struct Client {
     vector<string> list;
     for (size_t i = 0; i < json_object_array_length(hosts); i++)
       list.push_back(str(json_object_array_get_idx(hosts, i)));
-    if (!probe(list))
+    if (!probe(list, failed))
       throw Error("未找到可用网关");
   }
-  void login(string user, string pass) {
+  static bool temporary(CURLcode code) {
+    return code == CURLE_COULDNT_RESOLVE_HOST ||
+           code == CURLE_COULDNT_CONNECT || code == CURLE_OPERATION_TIMEDOUT ||
+           code == CURLE_RECV_ERROR || code == CURLE_SEND_ERROR ||
+           code == CURLE_GOT_NOTHING;
+  }
+  Json account(string path, string body = {}) {
+    bool loginRequest = !body.empty();
     if (host.empty())
       discover();
-    auto j = parse(request(host + "/api/v1/passport/auth/login", "POST",
-                           object({{"email", user}, {"password", pass}}))
-                       .data);
+    for (int attempt = 0;; ++attempt) {
+      try {
+        auto j =
+            parse(send(host + path, loginRequest ? "POST" : "GET", body,
+                       loginRequest ? "" : "Authorization: " + jwt, "FlClash")
+                      .data);
+        return j;
+      } catch (const TransportError &e) {
+        if (!temporary(e.code))
+          throw;
+        // Only repeat a login when no request could have reached the server.
+        if (loginRequest && e.code != CURLE_COULDNT_RESOLVE_HOST &&
+            e.code != CURLE_COULDNT_CONNECT) {
+          host.clear();
+          throw;
+        }
+      } catch (const HttpError &e) {
+        if (loginRequest ||
+            (e.status != 502 && e.status != 503 && e.status != 504))
+          throw;
+      }
+      auto failed = host;
+      host.clear();
+      if (attempt || quitting)
+        throw Error("网关暂时不可用，请稍后重试");
+      discover(failed);
+    }
+  }
+  Json service(string path, string body = {}) {
+    if (jwt.empty())
+      throw Error("请先登录");
+    try {
+      auto route = "/api/v1/user/" + path;
+      if (body.empty())
+        return account(route);
+      if (host.empty())
+        discover();
+      auto result = parse(
+          send(host + route, "POST", body, "Authorization: " + jwt, "FlClash")
+              .data);
+      if (!num(result.get(), "data"))
+        throw Error("服务端未确认提交，请刷新工单列表核对");
+      return result;
+    } catch (const HttpError &e) {
+      if (e.status == 404)
+        throw Error("当前网关未提供此服务");
+      if (e.status == 422)
+        throw Error("服务端未接受请求，请检查填写内容或工单状态");
+      throw;
+    } catch (const TransportError &) {
+      if (!body.empty())
+        throw Error("无法确认提交结果，请先刷新工单列表，避免重复提交");
+      throw;
+    }
+  }
+  void login(string user, string pass) {
+    auto j = account("/api/v1/passport/auth/login",
+                     object({{"email", user}, {"password", pass}}));
     string token = val(field(j.get(), "data"), "auth_data");
     if (token.empty())
       throw Error("登录失败，请检查邮箱和密码");
     save(cfg / "auth.json", object({{"email", user}, {"jwt", token}}));
+    preferred = host;
     email = user;
     jwt = token;
     password = pass;
   }
-  void prepare() {
+  bool missingGeo() const {
+    for (auto &[name, file] : geoNames)
+      if (!fs::exists(data / file) || fs::file_size(data / file) <= 1024)
+        return true;
+    return false;
+  }
+  void prepare(const string &yaml) {
     binary = fs::exists(data / "managed.sha256") ? "" : findBin("mihomo");
     if (binary.empty()) {
       binary = (data / "mihomo").string();
@@ -228,9 +332,23 @@ struct Client {
       auto dest = data / file;
       if (fs::exists(dest) && fs::file_size(dest) > 1024)
         continue;
-      auto sum = digest(
-          download(geoUrl + name + ".sha256sum", pid ? options.port : 0));
-      verified(dest, download(geoUrl + name, pid ? options.port : 0), sum);
+      // Only fetch rules referenced by this profile on the critical path.
+      bool dat = yaml.find("geodata-mode: true") != string::npos;
+      bool needed = name == "geosite.dat"
+                        ? yaml.find("GEOSITE,") != string::npos
+                    : name == "GeoLite2-ASN.mmdb"
+                        ? yaml.find("IP-ASN,") != string::npos
+                        : (name == "geoip.dat") == dat &&
+                              yaml.find("GEOIP,") != string::npos;
+      if (!needed)
+        continue;
+      try {
+        auto sum = digest(
+            download(geoUrl + name + ".sha256sum", pid ? options.port : 0));
+        verified(dest, download(geoUrl + name, pid ? options.port : 0), sum);
+      } catch (const Error &e) {
+        throw Error("下载规则库 " + file + " 失败 · " + e.what());
+      }
     }
   }
   Json api(string path, string method = "GET", string body = "") {
@@ -241,13 +359,23 @@ struct Client {
             .data;
     return parse(s.empty() ? "{}" : s);
   }
+  struct InvalidProfile : Error {
+    using Error::Error;
+  };
   void apply(Options next, string source = "") {
     bool update = !source.empty();
     if (!update)
       source = readFile(raw);
-    auto yaml = runtimeYaml(source, next, secret);
+    string yaml;
+    try {
+      yaml = runtimeYaml(source, next, secret);
+    } catch (const Error &e) {
+      throw InvalidProfile(e.what());
+    }
     lock_guard<mutex> guard(componentFiles);
-    prepare();
+    prepare(yaml);
+    if (next.tun && !fs::exists("/dev/net/tun"))
+      throw Error("未找到 /dev/net/tun");
     if (next.tun &&
         command({"getcap", binary}).find("cap_net_admin") == string::npos)
       throw Error("TUN 需要 cap_net_admin，请参考安装说明");
@@ -255,15 +383,27 @@ struct Client {
     save(tmp, yaml);
     try {
       command({binary, "-t", "-d", data, "-f", tmp});
-    } catch (...) {
+    } catch (const Error &) {
       fs::remove(tmp);
-      throw;
+      throw InvalidProfile("内核配置检查失败，未替换订阅");
     }
     auto before = readFile(run);
     fs::rename(tmp, run);
     try {
-      if (pid)
+      if (pid) {
         api("/configs?force=true", "PUT", object({{"path", run.string()}}));
+        if (next.tun || options.tun) {
+          try {
+            auto state = api("/configs");
+            auto tun = field(state.get(), "tun");
+            if (!field(tun, "enable") || bool(num(tun, "enable")) != next.tun)
+              throw Error("TUN 状态不符合预期，已停止内核");
+          } catch (...) {
+            stop();
+            throw;
+          }
+        }
+      }
     } catch (...) {
       save(run, before);
       throw;
@@ -275,15 +415,21 @@ struct Client {
     if (desktop.active)
       desktop.set(next.port);
   }
+  void readPlan(J d) {
+    planName = val(field(d, "plan"), "name");
+    if (planName.empty())
+      planName = val(d, "plan_name");
+    usedBytes =
+        double(max<int64_t>(0, num(d, "u"))) + max<int64_t>(0, num(d, "d"));
+    totalBytes = max<int64_t>(0, num(d, "transfer_enable"));
+    fraction = totalBytes ? max(0., 1 - usedBytes / totalBytes) : 0;
+    expiryKnown = json_object_object_get_ex(d, "expired_at", nullptr);
+    expires = num(d, "expired_at");
+    hasPlan = true;
+  }
   void refresh() {
     due = time(nullptr) + 900;
-    if (host.empty())
-      discover();
-    auto get = [&] {
-      return parse(request(host + "/api/v1/user/getSubscribe", "GET", "",
-                           "Authorization: " + jwt)
-                       .data);
-    };
+    auto get = [&] { return account("/api/v1/user/getSubscribe"); };
     Json j;
     try {
       j = get();
@@ -297,29 +443,29 @@ struct Client {
     string url = val(d, "subscribe_url");
     if (url.empty())
       throw Error("账号暂无可用订阅");
-    double total = num(d, "transfer_enable"),
-           used = double(num(d, "u")) + num(d, "d"),
-           left = max(0., total - used);
-    fraction = total ? clamp(left / total, 0., 1.) : 0;
-    time_t end = num(d, "expired_at");
-    char date[64] = "不限时";
-    tm t{};
-    if (end && localtime_r(&end, &t))
-      strftime(date, sizeof date, "%Y-%m-%d 到期", &t);
-    char buf[256];
-    snprintf(buf, sizeof buf,
-             "剩余 %.2f GiB    已用 %.2f / %.2f GiB    ·    %s",
-             left / 1073741824, used / 1073741824, total / 1073741824, date);
-    plan = buf;
-    usedBytes = used;
-    totalBytes = total;
-    expires = end;
-    hasPlan = true;
+    readPlan(d);
+    preferred = host;
     if (!trusted(url))
       throw Error("订阅需要 HTTPS 域名");
-    auto r = request(url, "GET", "", "", false, ua);
-    if (r.data.empty())
+    Response r;
+    try {
+      r = send(url, "GET", "", "", ua);
+    } catch (const HttpError &e) {
+      if (e.status == 567 || e.status == 403)
+        throw Error("订阅地址拒绝访问（HTTP " + to_string(e.status) +
+                    "），请联系服务商确认订阅权限和地址");
+      if (e.status == 401)
+        throw Error("订阅地址授权失效，请刷新订阅或联系服务商");
+      throw Error(string("下载订阅失败 · ") + e.what());
+    } catch (const TransportError &e) {
+      throw Error(string("下载订阅失败 · ") + e.what());
+    }
+    auto pos = r.data.find_first_not_of(
+        " \t\r\n", r.data.rfind("\xef\xbb\xbf", 0) == 0 ? 3 : 0);
+    if (pos == string::npos)
       throw Error("订阅为空");
+    if (r.data[pos] == '<')
+      throw Error("订阅返回了网页，请联系服务商确认订阅地址");
     apply(options, r.data);
     lastRefresh = time(nullptr);
     due = time(nullptr) + r.hours * 3600;
@@ -331,6 +477,7 @@ struct Client {
     auto all = field(j.get(), "proxies");
     if (!json_object_is_type(all, json_type_object))
       throw Error("节点列表无效");
+    ++generation;
     groups.clear();
     delays.clear();
     protocols.clear();
@@ -356,17 +503,79 @@ struct Client {
     api("/proxies/" + escape(group), "PUT", object({{"name", node}}));
     groups.at(group).current = node;
   }
-  void speed(string group, string node) {
-    auto j =
-        api((node.empty() ? "/group/" + escape(group)
-                          : "/proxies/" + escape(node)) +
-            "/delay?timeout=5000&url=http://cp.cloudflare.com/generate_204");
-    if (node.empty()) {
-      for (auto &name : groups.at(group).names)
-        delays[name] = num(j.get(), name.c_str());
-    } else
-      delays[node] = num(j.get(), "delay");
+  void changeMode(const string &mode) {
+    if (mode != "direct" && mode != "rule" && mode != "global")
+      throw Error("未知代理模式");
+    string old = options.mode;
+    if (mode == old)
+      return;
+    auto patch = [&](const string &value) {
+      api("/configs", "PATCH", object({{"mode", value}}));
+    };
+    if (pid)
+      patch(mode);
+    options.mode = mode;
+    // The runtime YAML is regenerated from options before every start or
+    // reload.
+    try {
+      persist();
+    } catch (...) {
+      options.mode = old;
+      if (pid)
+        patch(old);
+      throw;
+    }
   }
+  using Measurements = map<string, int>;
+  static Measurements probeDelay(const string &group, const string &node,
+                                 const vector<string> &members,
+                                 const function<Json(string)> &get) {
+    const bool batch = node.empty();
+    string path =
+        (batch ? "/group/" + escape(group) : "/proxies/" + escape(node)) +
+        "/delay?timeout=";
+    Measurements results;
+    for (int i = 0; i < 2; ++i) {
+      auto url = i ? "https://www.gstatic.com/generate_204"
+                   : "http://cp.cloudflare.com/generate_204";
+      try {
+        auto j = get(path + (i ? "6000" : "5000") + "&url=" + escape(url));
+        if (batch) {
+          for (const auto &name : members) {
+            auto delay = num(j.get(), name.c_str());
+            if (results[name] <= 0)
+              results[name] = delay > 0 && delay <= INT_MAX ? int(delay) : 0;
+          }
+        } else
+          results[node] = max<int64_t>(0, num(j.get(), "delay"));
+        if (all_of(results.begin(), results.end(),
+                   [](const auto &p) { return p.second > 0; }))
+          return results;
+      } catch (const HttpError &e) {
+        if (e.status != 504 && e.status != 503)
+          throw;
+        int failure = e.status == 504 ? 0 : -2;
+        if (batch) {
+          for (const auto &name : members)
+            if (results[name] <= 0)
+              results[name] = failure;
+        } else
+          results[node] = failure;
+      } catch (const TransportError &e) {
+        if (e.code != CURLE_OPERATION_TIMEDOUT)
+          throw;
+        if (batch) {
+          for (const auto &name : members)
+            results.emplace(name, 0);
+        } else
+          results[node] = 0;
+      }
+      if (quitting)
+        break;
+    }
+    return results;
+  }
+  unsigned long generation = 0;
   bool exited() {
     if (!pid || waitpid(pid, nullptr, WNOHANG) != pid)
       return false;
@@ -375,6 +584,7 @@ struct Client {
     return true;
   }
   void stop() {
+    options.tun = false;
     if (pid) {
       kill(pid, SIGTERM);
       for (int i = 0; i < 50; i++) {
@@ -390,15 +600,129 @@ struct Client {
         pid = 0;
       }
     }
+    ++generation;
     groups.clear();
     delays.clear();
     if (desktop.active)
       desktop.set(0);
   }
-  void start() {
+  void startSession() {
     if (pid)
       return;
-    apply(options);
+    if (fs::exists(raw)) {
+      try {
+        start();
+        return;
+      } catch (const InvalidProfile &) {
+        if (jwt.empty() || quitting)
+          throw;
+      }
+    }
+    refresh();
+    start(true);
+  }
+  void connectProxy(bool tun, bool desktopProxy) {
+    bool started = !pid;
+    if (started)
+      startSession();
+    try {
+      if (tun && !options.tun)
+        setTun(true);
+      if (desktopProxy)
+        desktop.set(options.port);
+    } catch (...) {
+      if (started)
+        stop();
+      throw;
+    }
+  }
+  void connectPreferred() { connectProxy(preferTun, !preferTun); }
+  void resumeSession(bool wasTun, bool wasDesktop) {
+    if (jwt.empty() || quitting)
+      return;
+    if (exited())
+      connectProxy(wasTun, wasDesktop);
+    if (!pid)
+      return;
+    api("/version");
+    if (wasTun || wasDesktop)
+      refresh();
+    else
+      list();
+  }
+  string diagnostics() {
+    string report;
+    auto check = [&](string title, auto test) {
+      if (quitting)
+        return;
+      report += title + "　";
+      try {
+        report += test();
+      } catch (const HttpError &e) {
+        report += "HTTP " + to_string(e.status);
+      } catch (const TransportError &e) {
+        report += e.what();
+      } catch (const exception &) {
+        report += "检查失败";
+      }
+      report += "\n";
+    };
+    check("网关列表", [&] {
+      auto j = parse(loadCos(cos));
+      auto hosts = field(j.get(), "hosts");
+      return json_object_is_type(hosts, json_type_array) &&
+                     json_object_array_length(hosts)
+                 ? "可用"
+                 : "列表为空或格式不符";
+    });
+    check("服务网关", [&] {
+      if (host.empty())
+        return "尚未选择，请重选网关";
+      auto j = parse(
+          send(host + "/api/v1/guest/comm/config", "GET", "", "", "FlClash")
+              .data);
+      return json_object_is_type(field(j.get(), "data"), json_type_object)
+                 ? "可用"
+                 : "响应异常";
+    });
+    check("本地订阅", [&] {
+      if (!fs::exists(raw))
+        return "尚未下载";
+      runtimeYaml(readFile(raw), options, secret);
+      return "格式正常";
+    });
+    check("内核控制器", [&] {
+      if (!pid)
+        return "未运行";
+      auto j = api("/configs");
+      return num(j.get(), "mixed-port") == options.port ? "端口配置正常"
+                                                        : "端口不一致";
+    });
+    check("代理出站", [&] {
+      if (!pid)
+        return "未测试";
+      auto r = request("https://www.gstatic.com/generate_204", "GET", "", "",
+                       false, "FreeCat", options.port);
+      return r.data.empty() ? "连通" : "返回非空内容";
+    });
+    return report;
+  }
+  void setTun(bool enabled) {
+    if (enabled && !pid)
+      startSession();
+    auto next = options;
+    next.tun = enabled;
+    apply(next);
+    preferTun = enabled;
+    persist();
+    if (pid)
+      list();
+  }
+  void start(bool prepared = false) {
+    if (pid)
+      return;
+    if (!prepared)
+      apply(options);
     for (int port : {9090, options.port}) {
       int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
       sockaddr_in addr{};
@@ -458,6 +782,6 @@ struct Client {
     fraction = 0;
     hasPlan = false;
     lastRefresh = 0;
-    plan = "尚未同步套餐";
+    planName.clear();
   }
 };

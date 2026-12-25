@@ -80,10 +80,17 @@ void tone(W w, string name) {
     mark(w, k, k == name);
 }
 string quality(int n) {
-  return n < 0 ? "" : n == 0 || n > 400 ? "bad" : n >= 150 ? "warn" : "good";
+  return n == -2             ? "bad"
+         : n < 0             ? ""
+         : n == 0 || n > 400 ? "bad"
+         : n >= 150          ? "warn"
+                             : "good";
 }
 string delayText(int n) {
-  return n < 0 ? "未测速" : n == 0 ? "超时" : to_string(n) + " ms";
+  return n == -2  ? "不可达"
+         : n < 0  ? "未测速"
+         : n == 0 ? "超时"
+                  : to_string(n) + " ms";
 }
 string amount(double v) {
   char buf[64];
@@ -266,29 +273,18 @@ struct Window {
       work("断开连接", [this] { client.stop(); });
       return;
     }
-    work("一键连接", [this] {
-      bool started = !client.pid;
-      if (!fs::exists(client.raw))
-        client.refresh();
-      if (started)
-        client.start();
-      try {
-        if (!client.options.tun)
-          client.desktop.set(client.options.port);
-      } catch (...) {
-        if (started)
-          client.stop();
-        throw;
-      }
-    });
+    work("一键连接", [this] { client.connectPreferred(); });
   }
   Client client;
+  ResumeDetector resume;
+  W atLogin, autoConnect, diagnose, diagnosis;
+  string diagnosticResult;
   W panel, win, mainBox, stack, top, title, status, spinner, login, email,
       password, gateway, logout, account, quota, usage, expiry, stamp,
       refreshBtn, power, system, tun, cap, portBtn, current, ping, modeTag,
       kernel, up, down;
   W group, search, sortBy, grid, batch, empty, emptyAction, emptyText;
-  W theme, port, lan, cos, hosts, agent, capDetail, autoUpdate;
+  W theme, port, lan, cos, hosts, agent, capDetail, autoUpdate, tunPreference;
   W logView, filter, level, pause, logScroll;
   W nav[4], modes[3];
   string pages[4] = {"概览", "节点", "设置", "日志"};
@@ -356,7 +352,7 @@ struct Window {
     }
   }
   W banner, bannerText;
-  future<string> upstream;
+  future<Services> upstream;
   future<void> job;
   future<Traffic::Sample> meter;
 
@@ -392,6 +388,14 @@ struct Window {
     clearAt = time(nullptr) + 6;
     log(msg, lv);
   }
+  bool checkedGeo = false;
+  void busy(bool active) {
+    for (auto w :
+         {login, panel, logout, power, quick, trayConnect,
+          gtk_stack_get_child_by_name(GTK_STACK(stack), pages[1].c_str()),
+          gtk_stack_get_child_by_name(GTK_STACK(stack), pages[2].c_str())})
+      gtk_widget_set_sensitive(w, !active);
+  }
   void work(string msg, Action action) {
     if (job.valid() || quitting)
       return;
@@ -405,8 +409,7 @@ struct Window {
     tone(status, "accent");
     log(msg);
     gtk_spinner_start(GTK_SPINNER(spinner));
-    gtk_widget_set_sensitive(trayConnect, false);
-    gtk_widget_set_sensitive(mainBox, false);
+    busy(true);
     job = worker.submit(move(action));
   }
   void switchPage(int p) {
@@ -414,6 +417,8 @@ struct Window {
     for (int i = 0; i < 4; i++)
       mark(nav[i], "active", i == page);
     caption(title, pages[p]);
+    if (p == 1 && !job.valid())
+      showNodes();
     gtk_stack_set_visible_child_name(GTK_STACK(stack), pages[p].c_str());
   }
   void applyTheme() {
@@ -429,16 +434,29 @@ struct Window {
     g_free(name);
     gtk_css_provider_load_from_data(css, themeCSS(dark).c_str(), -1, nullptr);
   }
+  int pendingMode = -1, requestedMode = -1;
+  void highlightMode(int selected) {
+    for (int i = 0; i < 3; i++)
+      mark(modes[i], "active", i == selected);
+    caption(modeTag, modeNames[selected]);
+  }
   void setMode(int i) {
-    if (client.options.mode == ids[i])
+    if (quitting)
       return;
-    auto o = client.options;
-    o.mode = ids[i];
-    work("切换到" + modeNames[i] + "模式", [this, o] {
-      client.apply(o);
-      if (client.pid)
-        client.list();
-    });
+    if (pendingMode >= 0) {
+      requestedMode = i;
+      highlightMode(i);
+      return;
+    }
+    if (job.valid() || client.options.mode == ids[i])
+      return;
+    pendingMode = requestedMode = i;
+    highlightMode(i);
+    work("切换到" + modeNames[i] + "模式",
+         [this, i] { client.changeMode(ids[i]); });
+    gtk_widget_set_sensitive(panel, true);
+    for (auto w : {system, tun, refreshBtn, ping})
+      gtk_widget_set_sensitive(w, false);
   }
   void powerAction() {
     if (client.jwt.empty()) {
@@ -446,15 +464,11 @@ struct Window {
       gtk_widget_grab_focus(email);
       return;
     }
-    if (!client.pid && !fs::exists(client.raw)) {
-      refresh();
-      return;
-    }
     work(client.pid ? "停止内核" : "启动内核", [this] {
       if (client.pid)
         client.stop();
       else
-        client.start();
+        client.startSession();
     });
   }
   void refresh() {
@@ -470,11 +484,7 @@ struct Window {
       return;
     }
     o.tun = !o.tun;
-    work(o.tun ? "开启 TUN" : "关闭 TUN", [this, o] {
-      client.apply(o);
-      if (client.pid)
-        client.list();
-    });
+    work(o.tun ? "开启 TUN" : "关闭 TUN", [this, o] { client.setTun(o.tun); });
   }
   void permissions() {
     auto path = client.binary;
@@ -488,7 +498,10 @@ struct Window {
       capable = command({"getcap", path}).find("cap_net_admin") != string::npos;
     } catch (...) {
     }
-    caption(cap, capable ? "已授权" : "需要授权 ›");
+    caption(cap, !capable                           ? "需要授权 ›"
+                 : client.pid && client.options.tun ? "运行中"
+                 : client.preferTun                 ? "下次连接启用"
+                                                    : "已授权");
     tone(cap, capable ? "good" : "warn");
     caption(capDetail, (capable ? "已授予 cap_net_admin · "
                                 : "请管理员为可信内核授予 cap_net_admin · ") +
@@ -514,24 +527,70 @@ struct Window {
       phase = 3;
       client.refresh();
       phase = 4;
-      client.start();
+      client.start(true);
+      if (client.autoConnect)
+        client.connectPreferred();
     });
   }
   int latency(string n) {
     auto &d = client.delays;
     return d.count(n) ? d.at(n) : -1;
   }
+  future<Client::Measurements> testing;
+  unsigned long testGeneration = 0;
+  string testNode, testGroup;
+  bool ignoreHistory = false;
   void measure(string n) {
-    auto g = selected(group);
-    work(n.empty() ? "整组测速" : "节点测速", [this, g, n] {
-      try {
-        client.speed(g, n);
-      } catch (...) {
-        if (!n.empty())
-          client.delays[n] = 0;
-        throw;
+    if (job.valid() || testing.valid() || !client.pid)
+      return;
+    auto groupName = selected(group);
+    if (n.empty() && !client.groups.count(groupName))
+      return;
+    auto members =
+        n.empty() ? client.groups.at(groupName).names : vector<string>{};
+    testGeneration = client.generation;
+    testNode = n;
+    testGroup = groupName;
+    ignoreHistory = history.valid();
+    testing =
+        async(launch::async, [groupName, n, members, key = client.secret] {
+          return Client::probeDelay(groupName, n, members, [&](string path) {
+            return parse(
+                request(local + path, "GET", "", "Authorization: Bearer " + key)
+                    .data);
+          });
+        });
+    toast(n.empty() ? "整组测速中…" : "节点测速中…");
+    resizePending = true;
+  }
+  void finishTest() {
+    if (!testing.valid() || testing.wait_for(0ms) != future_status::ready)
+      return;
+    try {
+      auto results = testing.get();
+      if (client.pid && testGeneration == client.generation) {
+        int ok = 0;
+        for (auto &[name, value] : results) {
+          client.delays[name] = value;
+          ok += value > 0;
+        }
+        if (testNode.empty()) {
+          toast("整组测速完成 · " + to_string(ok) + " / " +
+                    to_string(results.size()) + " 个可用",
+                ok ? "INFO" : "WARN");
+        } else {
+          auto d = results.at(testNode);
+          toast(d > 0 ? "节点延迟 · " + delayText(d)
+                      : "两个测速地址均未成功 · " + delayText(d) +
+                            "，请检查线路或更换节点",
+                d > 0 ? "INFO" : "WARN");
+        }
+        nextHistory = time(nullptr) + 15;
       }
-    });
+    } catch (const exception &e) {
+      toast(string("测速请求失败 · ") + e.what(), "WARN");
+    }
+    resizePending = true;
   }
   void summary() {
     string g = client.options.mode == "global" ? "GLOBAL" : selected(group);
@@ -544,9 +603,15 @@ struct Window {
     gtk_widget_set_tooltip_text(current,
                                 ("策略组 · " + g + "\n" + name).c_str());
     int n = latency(name);
-    gtk_button_set_label(GTK_BUTTON(ping), delayText(n).c_str());
+    gtk_button_set_label(
+        GTK_BUTTON(ping),
+        testing.valid() &&
+                (testNode.empty() ? g == testGroup : testNode == name)
+            ? "测速中…"
+            : delayText(n).c_str());
     tone(ping, quality(n));
-    gtk_widget_set_sensitive(ping, client.pid && !name.empty());
+    gtk_widget_set_sensitive(ping,
+                             client.pid && !name.empty() && !testing.valid());
   }
   bool resizePending = false;
   W placeholders = nullptr;
@@ -554,6 +619,8 @@ struct Window {
     if (job.valid())
       return;
     summary();
+    if (page != 1)
+      return;
     auto kids = gtk_container_get_children(GTK_CONTAINER(grid));
     for (auto l = kids; l; l = l->next)
       gtk_widget_destroy(GTK_WIDGET(l->data));
@@ -573,8 +640,22 @@ struct Window {
         };
         return rank(a) < rank(b);
       });
+    constexpr int perPage = 30;
+    int count = static_cast<int>(names.size());
+    offset = min(offset, max(0, count - 1) / perPage * perPage);
+    gtk_widget_set_visible(pager, count > perPage);
+    gtk_widget_set_sensitive(earlier, offset > 0);
+    gtk_widget_set_sensitive(later, offset + perPage < count);
+    caption(pageLabel, to_string(offset + 1) + " – " +
+                           to_string(min(count, offset + perPage)) + " / " +
+                           to_string(count));
     gtk_widget_set_visible(empty, names.empty());
-    gtk_widget_set_sensitive(batch, it != client.groups.end());
+    gtk_widget_set_sensitive(batch,
+                             it != client.groups.end() && !testing.valid());
+    gtk_button_set_label(GTK_BUTTON(batch),
+                         testing.valid() && testNode.empty() && testGroup == g
+                             ? "测速中…"
+                             : "整组测速");
     gtk_widget_set_sensitive(group, !client.groups.empty());
     if (names.empty()) {
       bool auth = !client.jwt.empty();
@@ -590,7 +671,8 @@ struct Window {
       return;
     }
     int i = 0;
-    for (auto n : names) {
+    for (int index = offset; index < min(count, offset + perPage); index++) {
+      auto n = names[index];
       bool active = n == it->second.current;
       auto tile = style(box(nullptr, true, 4), "tile");
       mark(tile, "selected", active);
@@ -615,6 +697,10 @@ struct Window {
       auto test =
           style(button(tile, delayText(d).c_str(), [this, n] { measure(n); }),
                 "mono");
+      gtk_widget_set_sensitive(test, !testing.valid());
+      if (testing.valid() &&
+          (testNode.empty() ? g == testGroup : n == testNode))
+        gtk_button_set_label(GTK_BUTTON(test), "测速中");
       style(test, "pill");
       tone(test, quality(d));
       gtk_widget_set_valign(test, GTK_ALIGN_CENTER);
@@ -626,8 +712,10 @@ struct Window {
   void render() {
     drawing = true;
     gtk_widget_hide(placeholders);
+    gtk_widget_hide(pager);
     auto &c = client;
     bool auth = !c.jwt.empty();
+    showServices(auth);
     gtk_widget_set_visible(login, !auth);
     gtk_widget_set_visible(panel, auth);
     gtk_widget_set_visible(logout, auth);
@@ -653,7 +741,10 @@ struct Window {
       caption(chartDown, "↓ -- KiB/s");
     }
     caption(gateway, c.host.empty() ? "尚未连接网关" : c.host);
-    caption(account, c.email);
+    string identity =
+        c.planName.empty() ? c.email : c.planName + " · " + c.email;
+    caption(account, identity);
+    gtk_widget_set_tooltip_text(account, identity.c_str());
     caption(kernel, c.pid ? "●  内核运行中" : "●  内核已停止");
     tone(kernel, c.pid ? "good" : "bad");
     if (!c.pid) {
@@ -663,7 +754,8 @@ struct Window {
     gtk_button_set_label(GTK_BUTTON(power), c.pid ? "停止内核" : "启动内核");
     style(power, "flat");
     switchState(system, c.desktop.active);
-    switchState(tun, c.options.tun);
+    switchState(tun, c.pid && c.options.tun);
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(tunPreference), c.preferTun);
     gtk_widget_set_sensitive(system, c.pid || c.desktop.active);
     gtk_widget_set_sensitive(tun, fs::exists(c.raw));
     permissions();
@@ -678,22 +770,35 @@ struct Window {
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(lan), c.options.lan);
     gtk_button_set_label(GTK_BUTTON(portBtn),
                          ("127.0.0.1:" + to_string(c.options.port)).c_str());
+    bool metered = c.hasPlan && c.totalBytes > 0;
     gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(quota),
-                                  c.hasPlan ? 1 - c.fraction : 0);
-    bool exhausted = c.hasPlan && c.fraction == 0;
-    caption(usage, !c.hasPlan ? "暂无套餐数据"
-                              : (exhausted ? "流量已耗尽  " : "已用  ") +
-                                    amount(c.usedBytes) + "  /  " +
-                                    amount(c.totalBytes));
-    tone(usage, exhausted ? "bad" : "");
+                                  metered ? 1 - c.fraction : 0);
+    bool exhausted = metered && c.fraction == 0;
+    string details = "暂无套餐数据";
+    if (c.hasPlan) {
+      details = "已用 " + amount(c.usedBytes);
+      if (metered)
+        details = (exhausted ? "流量已耗尽"
+                             : "剩余 " + amount(c.totalBytes - c.usedBytes)) +
+                  "   ·   " + details + " / " + amount(c.totalBytes);
+      else
+        details += "   ·   总额度未知";
+    }
+    caption(usage, details);
+    gtk_widget_set_tooltip_text(usage, details.c_str());
+    tone(usage, exhausted ? "bad" : metered && c.fraction <= .1 ? "warn" : "");
     auto days = (long long)ceil(difftime(c.expires, time(nullptr)) / 86400.);
     caption(expiry,
-            !c.hasPlan ? "请刷新订阅"
+            !c.hasPlan       ? "请刷新订阅"
+            : !c.expiryKnown ? "到期时间未知"
             : !c.expires
                 ? "不限时"
                 : dateText(c.expires, "%Y-%m-%d") +
                       (days <= 0 ? " 已到期"
                                  : " · 剩余 " + to_string(days) + " 天"));
+    tone(expiry, c.hasPlan && c.expires && days <= 7
+                     ? (days <= 0 ? "bad" : "warn")
+                     : "");
     caption(stamp, c.lastRefresh
                        ? "上次同步 " + dateText(c.lastRefresh, "%m-%d %H:%M")
                        : "尚未同步");
@@ -724,7 +829,7 @@ struct Window {
     if (history.valid() && history.wait_for(0ms) == future_status::ready) {
       try {
         auto [name, delay] = history.get();
-        if (client.pid && name == node && delay >= 0 &&
+        if (!ignoreHistory && client.pid && name == node && delay >= 0 &&
             latency(name) != delay) {
           client.delays[name] = delay;
           summary();
@@ -732,10 +837,11 @@ struct Window {
       } catch (...) {
       }
     }
-    if (!client.pid || page != 0 || history.valid() ||
+    if (!client.pid || testing.valid() || page != 0 || history.valid() ||
         time(nullptr) < nextHistory)
       return;
     nextHistory = time(nullptr) + 15;
+    ignoreHistory = false;
     history = async(launch::async, [node, key = client.secret] {
       auto j = parse(
           request(local + "/proxies", "GET", "", "Authorization: Bearer " + key)
@@ -752,8 +858,6 @@ struct Window {
     });
   }
   void tick() {
-    if (upstream.valid() && upstream.wait_for(0ms) == future_status::ready)
-      showNotice(upstream.get());
     if (clearAt && time(nullptr) > clearAt) {
       caption(status, "");
       gtk_widget_set_tooltip_text(status, nullptr);
@@ -769,35 +873,81 @@ struct Window {
         return;
       try {
         job.get();
+        if (onResult)
+          onResult(serviceResult.get());
+        if (!diagnosticResult.empty()) {
+          caption(diagnosis, diagnosticResult);
+          gtk_widget_show(diagnosis);
+          diagnosticResult.clear();
+        }
         toast(operation + "完成");
       } catch (exception &e) {
         string m = e.what();
-        if (m.find("567") != string::npos)
+        if (m == "请求失败 · HTTP 567")
           m = "网关限制了本次访问（567），请联系服务商";
         else if (m.find("401") != string::npos || m.find("422") != string::npos)
           m = phase == 2 ? "请检查邮箱和密码"
                          : "登录已过期，请退出账号后重新登录";
-        else if (m.find("403") != string::npos)
+        else if (m == "请求失败 · HTTP 403")
           m = "服务器拒绝访问，请检查账号权限";
         if (!gtk_widget_get_visible(win))
           present();
         toast(m, "ERROR");
       }
+      onResult = {};
+      serviceResult.reset();
       phase = 0;
       gtk_spinner_stop(GTK_SPINNER(spinner));
-      gtk_widget_set_sensitive(mainBox, true);
-      render();
+      busy(false);
+      if (pendingMode >= 0) {
+        int desired = requestedMode, sent = pendingMode;
+        pendingMode = requestedMode = -1;
+        if (desired != sent && client.options.mode != ids[desired]) {
+          setMode(desired);
+          return;
+        }
+        for (int i = 0; i < 3; ++i)
+          if (client.options.mode == ids[i])
+            highlightMode(i);
+        gtk_widget_set_sensitive(system, client.pid || client.desktop.active);
+        gtk_widget_set_sensitive(tun, fs::exists(client.raw));
+        gtk_widget_set_sensitive(refreshBtn, true);
+        nextHistory = 0;
+        showNodes();
+      } else
+        render();
     }
     if (quitting) {
       gtk_main_quit();
       return;
     }
     try {
+      finishTest();
+      if (upstream.valid() && upstream.wait_for(0ms) == future_status::ready) {
+        services = upstream.get();
+        showServices(!client.jwt.empty());
+        if (!services.update.empty())
+          showNotice(services.update);
+        gtk_widget_set_tooltip_text(customer, services.customer.c_str());
+      }
       if (resizePending) {
         resizePending = false;
         showNodes();
       }
       checkUpdates();
+      if (!checkedGeo && client.pid && !components.valid()) {
+        checkedGeo = true;
+        if (client.missingGeo())
+          update(false);
+      }
+      bool woke = resume.poll();
+      if (woke && client.pid && !client.jwt.empty()) {
+        work("唤醒后检查网络",
+             [this, t = client.options.tun, d = client.desktop.active] {
+               client.resumeSession(t, d);
+             });
+        return;
+      }
       if (client.exited()) {
         toast("内核意外退出", "ERROR");
         render();
@@ -961,6 +1111,8 @@ struct Window {
         }),
         &traffic);
   }
+  W pager, earlier, later, pageLabel;
+  int offset = 0;
   void proxies() {
     auto p = pageBox(1), r = box(p, true, 8);
     group = add(r, gtk_combo_box_text_new(), true);
@@ -969,15 +1121,19 @@ struct Window {
       g_object_set(cells->data, "ellipsize", PANGO_ELLIPSIZE_END,
                    "max-width-chars", 16, nullptr);
     g_list_free(cells);
-    search = input(r, "搜索节点", true);
+    search = add(r, gtk_search_entry_new(), true);
+    gtk_entry_set_placeholder_text(GTK_ENTRY(search), "搜索节点");
+    gtk_entry_set_width_chars(GTK_ENTRY(search), 12);
     sortBy = add(r, gtk_check_button_new_with_label("延迟排序"));
     batch = button(r, "整组测速", [this] { measure(""); });
     auto redraw = [this] {
-      if (!drawing && !job.valid())
+      if (!drawing && !job.valid()) {
+        offset = 0;
         showNodes();
+      }
     };
     listen(group, "changed", redraw);
-    listen(search, "changed", redraw);
+    listen(search, "search-changed", redraw);
     listen(sortBy, "toggled", redraw);
     empty = card(p);
     emptyText = label(empty, "");
@@ -1000,6 +1156,16 @@ struct Window {
         style(label(tile, ""), "skeleton");
       }
     }
+    pager = box(p, true, 6);
+    pageLabel = style(label(pager, "", true), "mono");
+    earlier = button(pager, "上一页", [this] {
+      offset = max(0, offset - 30);
+      showNodes();
+    });
+    later = button(pager, "下一页", [this] {
+      offset += 30;
+      showNodes();
+    });
     grid = add(p, gtk_grid_new());
     gtk_grid_set_column_homogeneous(GTK_GRID(grid), true);
     gtk_grid_set_column_spacing(GTK_GRID(grid), 10);
@@ -1044,6 +1210,7 @@ struct Window {
                            json_object_new_string(ua.c_str()));
     json_object_object_add(j, "custom_hosts", json_object_get(arr.get()));
     try {
+      client.preferred.clear();
       client.persist();
       client.cos = url;
       client.ua = ua;
@@ -1054,6 +1221,167 @@ struct Window {
     } catch (exception &e) {
       toast(e.what(), "ERROR");
     }
+  }
+  W support, serviceView, ticketBox, ticketChoice, ticketTitle, ticketMessage,
+      ticketSend;
+  W notices, tickets, customer, invite, trafficDetails, serviceScroll;
+  vector<int64_t> ticketIds;
+  Services services;
+  Json serviceResult;
+  function<void(J)> onResult;
+  void display(string s) {
+    auto buf = gtk_text_view_get_buffer(GTK_TEXT_VIEW(serviceView));
+    gtk_text_buffer_set_text(buf, s.c_str(), -1);
+    gtk_widget_set_visible(serviceScroll, !s.empty());
+  }
+  void showServices(bool auth) {
+    gtk_widget_set_visible(customer, !services.customer.empty());
+    gtk_widget_set_visible(notices, auth && services.notices);
+    gtk_widget_set_visible(tickets, auth && services.tickets);
+    gtk_widget_set_visible(invite, auth && !services.invite.empty());
+    gtk_widget_set_visible(trafficDetails, auth && services.traffic);
+    if (!auth) {
+      display("");
+      ticketIds.clear();
+      gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(ticketChoice));
+      gtk_entry_set_text(GTK_ENTRY(ticketTitle), "");
+      gtk_entry_set_text(GTK_ENTRY(ticketMessage), "");
+    }
+    if (!auth || !services.tickets)
+      gtk_widget_hide(ticketBox);
+    gtk_widget_set_visible(
+        support, !services.customer.empty() ||
+                     (auth && (services.notices || services.tickets ||
+                               services.traffic || !services.invite.empty())));
+  }
+  void fetchService(string title, string path, function<void(J)> done,
+                    string body = "") {
+    if (job.valid() || quitting)
+      return;
+    onResult = move(done);
+    work(title,
+         [this, path, body] { serviceResult = client.service(path, body); });
+  }
+  int64_t selectedTicket() {
+    int i = gtk_combo_box_get_active(GTK_COMBO_BOX(ticketChoice));
+    return i > 0 && size_t(i) <= ticketIds.size() ? ticketIds[i - 1] : 0;
+  }
+  void buildSupport(W c) {
+    support = c;
+    auto r = box(c, true, 6);
+    notices = button(r, "公告", [this] {
+      fetchService("读取公告", "notice/fetch", [this](J j) {
+        auto a = Services::list(j);
+        string out;
+        for (size_t i = 0; i < json_object_array_length(a); ++i) {
+          auto item = json_object_array_get_idx(a, i);
+          out += Services::text(item, "title") + "\n" +
+                 Services::text(item, "content") + "\n\n";
+        }
+        gtk_widget_hide(ticketBox);
+        display(out.empty() ? "暂无公告" : out);
+      });
+    });
+    tickets = button(r, "我的工单", [this] {
+      fetchService("读取工单", "ticket/fetch", [this](J j) {
+        auto a = Services::list(j);
+        vector<string> names = {"新建工单"};
+        ticketIds.clear();
+        for (size_t i = 0; i < json_object_array_length(a); ++i) {
+          auto t = json_object_array_get_idx(a, i);
+          auto id = num(t, "id");
+          if (id <= 0)
+            continue;
+          names.push_back("#" + to_string(id) + " " +
+                          Services::text(t, "subject"));
+          ticketIds.push_back(id);
+        }
+        choices(ticketChoice, names, names[0]);
+        gtk_widget_show(ticketBox);
+        display(ticketIds.empty() ? "暂无工单，可填写主题和内容新建。"
+                                  : "选择已有工单查看对话或回复。");
+      });
+    });
+    customer = button(r, "联系客服 ↗", [this] {
+      if (trusted(services.customer) &&
+          !gtk_show_uri_on_window(GTK_WINDOW(win), services.customer.c_str(),
+                                  GDK_CURRENT_TIME, nullptr))
+        toast("未能打开客服链接", "ERROR");
+    });
+    invite = button(r, "邀请链接", [this] {
+      fetchService("查询邀请链接", "invite/fetch", [this](J j) {
+        auto codes = field(field(j, "data"), "codes");
+        string out;
+        if (json_object_is_type(codes, json_type_array))
+          for (size_t i = 0; i < json_object_array_length(codes); ++i) {
+            auto code = val(json_object_array_get_idx(codes, i), "code");
+            if (!code.empty())
+              out += services.invite + escape(code) + "\n";
+          }
+        gtk_widget_hide(ticketBox);
+        display(out.empty() ? "暂无邀请码" : out);
+      });
+    });
+    trafficDetails = button(r, "流量明细", [this] {
+      fetchService("读取流量明细", "stat/getTrafficLog", [this](J j) {
+        auto a = Services::list(j);
+        string out;
+        for (size_t i = 0; i < json_object_array_length(a); ++i) {
+          auto t = json_object_array_get_idx(a, i);
+          out += dateText(num(t, "record_at"), "%Y-%m-%d") + "    ↑ " +
+                 amount(num(t, "u")) + "    ↓ " + amount(num(t, "d")) + "\n";
+        }
+        gtk_widget_hide(ticketBox);
+        display(out.empty() ? "暂无流量记录" : out);
+      });
+    });
+    serviceScroll = add(c, gtk_scrolled_window_new(nullptr, nullptr));
+    gtk_widget_set_size_request(serviceScroll, -1, 146);
+    serviceView = gtk_text_view_new();
+    gtk_container_add(GTK_CONTAINER(serviceScroll), serviceView);
+    gtk_text_view_set_editable(GTK_TEXT_VIEW(serviceView), false);
+    gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(serviceView), GTK_WRAP_WORD_CHAR);
+    ticketBox = box(c);
+    ticketChoice = add(ticketBox, gtk_combo_box_text_new());
+    ticketTitle = input(ticketBox, "新工单主题");
+    listen(ticketChoice, "changed", [this] {
+      auto id = selectedTicket();
+      gtk_widget_set_visible(ticketTitle, !id);
+      gtk_entry_set_text(GTK_ENTRY(ticketMessage), "");
+      display("");
+      if (!id)
+        return;
+      fetchService("查看工单", "ticket/fetch?id=" + to_string(id), [this](J j) {
+        auto messages = field(field(j, "data"), "message");
+        string out;
+        if (json_object_is_type(messages, json_type_array))
+          for (size_t i = 0; i < json_object_array_length(messages); ++i) {
+            auto m = json_object_array_get_idx(messages, i);
+            out += (num(m, "is_me") ? "我　" : "客服　") +
+                   Services::text(m, "message") + "\n\n";
+          }
+        display(out.empty() ? "暂无对话" : out);
+      });
+    });
+    auto form = box(ticketBox, true);
+    ticketMessage = input(form, "工单内容，请勿填写密码或令牌", true);
+    ticketSend = button(form, "发送工单", [this] {
+      auto id = selectedTicket();
+      try {
+        auto body =
+            Services::messageBody(id, entry(ticketTitle), entry(ticketMessage));
+        fetchService(
+            "发送工单", id ? "ticket/reply" : "ticket/save",
+            [this](J) {
+              gtk_entry_set_text(GTK_ENTRY(ticketMessage), "");
+              gtk_entry_set_text(GTK_ENTRY(ticketTitle), "");
+              display("已发送，点击「我的工单」刷新列表。");
+            },
+            body);
+      } catch (exception &e) {
+        toast(e.what(), "WARN");
+      }
+    });
   }
   void settings() {
     auto p = pageBox(2);
@@ -1077,6 +1405,38 @@ struct Window {
         toast(e.what(), "ERROR");
       }
     });
+    c = section("启动与连接");
+    auto toggles = box(c, true, 18);
+    atLogin = add(toggles, gtk_check_button_new_with_label("登录桌面时启动"));
+    autoConnect =
+        add(toggles, gtk_check_button_new_with_label("启动后自动连接"));
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(atLogin),
+                                 client.autostart.enabled());
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(autoConnect),
+                                 client.autoConnect);
+    for (auto w : {atLogin, autoConnect})
+      listen(w, "toggled", [this, w] {
+        if (drawing)
+          return;
+        bool on = checked(w);
+        try {
+          if (w == atLogin)
+            client.autostart.set(on);
+          else {
+            client.autoConnect = on;
+            client.persist();
+          }
+          toast("启动设置已保存");
+        } catch (exception &e) {
+          if (w == autoConnect)
+            client.autoConnect = !on;
+          drawing = true;
+          gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(w), !on);
+          drawing = false;
+          toast(e.what(), "ERROR");
+        }
+      });
+    style(label(c, "自动连接会在订阅同步成功后启用系统代理或 TUN。"), "small");
     c = section("网络与端口");
     auto r = row(c, "混合端口", "HTTP 与 SOCKS 共用端口");
     port =
@@ -1099,6 +1459,22 @@ struct Window {
             capable ? "INFO" : "WARN");
     });
     capDetail = style(label(c, ""), "small");
+    tunPreference =
+        add(c, gtk_check_button_new_with_label("一键连接优先使用 TUN"));
+    listen(tunPreference, "toggled", [this] {
+      if (drawing || job.valid())
+        return;
+      bool prev = client.preferTun;
+      client.preferTun = checked(tunPreference);
+      try {
+        client.persist();
+        permissions();
+      } catch (exception &e) {
+        client.preferTun = prev;
+        render();
+        toast(e.what(), "ERROR");
+      }
+    });
     c = section("协议与网关");
     auto edit = [&](string k, string hint, string v) {
       auto w = input(row(c, k, hint), "");
@@ -1116,6 +1492,15 @@ struct Window {
     button(r, "保存协议设置", [this] { saveProtocol(); });
     button(r, "重选网关",
            [this] { work("探测网关", [this] { client.discover(); }); });
+    diagnose = button(r, "网络诊断", [this] {
+      caption(diagnosis, "正在检查网络…");
+      gtk_widget_show(diagnosis);
+      work("网络诊断", [this] { diagnosticResult = client.diagnostics(); });
+    });
+    diagnosis = style(label(c, ""), "small");
+    gtk_widget_set_tooltip_text(
+        diagnose, "检查网关、订阅和内核，并通过混合端口访问 gstatic.com");
+    buildSupport(section("服务与支持"));
     c = section("组件更新");
     updates = row(c, "内核与 Geo 库", "更新后重新启动内核生效");
     button(updates, "更新内核", [this] { update(true); });
@@ -1162,11 +1547,18 @@ struct Window {
     listen(filter, "changed", [this] { showLogs(); });
     listen(pause, "toggled", [this] { showLogs(); });
   }
+  void maximize() {
+    if (gtk_window_is_maximized(GTK_WINDOW(win)))
+      gtk_window_unmaximize(GTK_WINDOW(win));
+    else
+      gtk_window_maximize(GTK_WINDOW(win));
+  }
   Window() {
     gtk_style_context_add_provider_for_screen(
         gdk_screen_get_default(), GTK_STYLE_PROVIDER(css),
         GTK_STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
     win = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    gtk_window_set_decorated(GTK_WINDOW(win), false);
     gtk_window_set_title(GTK_WINDOW(win), "自由猫 · FreeCat");
     gtk_window_set_icon_name(GTK_WINDOW(win), "freecat");
     gtk_window_set_default_size(GTK_WINDOW(win), 900, 600);
@@ -1229,7 +1621,26 @@ struct Window {
     gtk_widget_set_valign(dismiss, GTK_ALIGN_START);
 
     top = style(box(root, true, 10), "top");
-    title = style(label(top, "", true), "title");
+    auto drag = add(top, gtk_event_box_new(), true);
+    gtk_event_box_set_visible_window(GTK_EVENT_BOX(drag), false);
+    gtk_widget_add_events(drag, GDK_BUTTON_PRESS_MASK);
+    title = style(gtk_label_new(""), "title");
+    gtk_label_set_xalign(GTK_LABEL(title), 0);
+    gtk_container_add(GTK_CONTAINER(drag), title);
+    g_signal_connect(
+        drag, "button-press-event",
+        G_CALLBACK(+[](W, GdkEventButton *ev, gpointer data) -> gboolean {
+          if (ev->button != 1)
+            return FALSE;
+          auto w = static_cast<Window *>(data);
+          if (ev->type == GDK_2BUTTON_PRESS)
+            w->maximize();
+          else
+            gtk_window_begin_move_drag(GTK_WINDOW(w->win), 1, ev->x_root,
+                                       ev->y_root, ev->time);
+          return TRUE;
+        }),
+        this);
     setupTray();
     logout =
         style(button(top, "退出账号",
@@ -1240,6 +1651,18 @@ struct Window {
     gtk_widget_set_tooltip_text(
         quick,
         "启动内核并启用系统代理；已配置 TUN 时使用 TUN。断开时停止内核。");
+    auto control = [&](const char *icon, const char *tip, Action f) {
+      auto w = style(
+          add(top, gtk_button_new_from_icon_name(icon, GTK_ICON_SIZE_MENU)),
+          "flat");
+      gtk_widget_set_tooltip_text(w, tip);
+      listen(w, "clicked", move(f));
+    };
+    control("window-minimize-symbolic", "最小化",
+            [this] { gtk_window_iconify(GTK_WINDOW(win)); });
+    control("window-maximize-symbolic", "最大化或还原", [this] { maximize(); });
+    control("window-close-symbolic", "关闭并退出",
+            [this] { gtk_window_close(GTK_WINDOW(win)); });
     stack = add(root, gtk_stack_new(), true);
     gtk_stack_set_transition_type(GTK_STACK(stack),
                                   GTK_STACK_TRANSITION_TYPE_CROSSFADE);
@@ -1251,6 +1674,23 @@ struct Window {
     auto foot = style(box(root, true, 6), "foot");
     spinner = add(foot, gtk_spinner_new());
     status = style(label(foot, "", true), "small");
+    auto resize = add(foot, gtk_event_box_new());
+    gtk_event_box_set_visible_window(GTK_EVENT_BOX(resize), false);
+    gtk_container_add(
+        GTK_CONTAINER(resize),
+        gtk_image_new_from_icon_name("view-more-symbolic", GTK_ICON_SIZE_MENU));
+    gtk_widget_set_tooltip_text(resize, "拖动调整窗口大小");
+    g_signal_connect(
+        resize, "button-press-event",
+        G_CALLBACK(+[](W, GdkEventButton *e, gpointer p) -> gboolean {
+          if (e->button != 1)
+            return FALSE;
+          gtk_window_begin_resize_drag(GTK_WINDOW(p),
+                                       GDK_WINDOW_EDGE_SOUTH_EAST, 1, e->x_root,
+                                       e->y_root, e->time);
+          return TRUE;
+        }),
+        win);
     applyTheme();
     switchPage(0);
     for (auto name : {"notify::gtk-theme-name",
@@ -1262,22 +1702,30 @@ struct Window {
                        this);
     gtk_widget_show_all(mainBox);
     gtk_widget_hide(banner);
+    gtk_widget_hide(diagnosis);
+    resume.poll();
     upstream = client.monitor();
     render();
     gtk_widget_show(win);
     g_timeout_add(
-        120,
+        40,
         +[](gpointer p) -> gboolean {
           static_cast<Window *>(p)->tick();
           return TRUE;
         },
         this);
-    work("探测可用网关", [this] {
-      if (client.jwt.empty())
-        client.discover();
-      else
-        client.refresh();
-    });
+    if (client.jwt.empty())
+      work("探测可用网关", [this] { client.discover(); });
+    else
+      work("恢复登录并启动内核", [this] {
+        client.due = time(nullptr) + 5;
+        client.startSession();
+        if (client.autoConnect) {
+          if (!client.lastRefresh)
+            client.refresh();
+          client.connectPreferred();
+        }
+      });
   }
 };
 int main(int argc, char **argv) {

@@ -1,6 +1,51 @@
 #include "client.hpp"
 #include <cassert>
+void checkDesktopRollback() {
+  Desktop desktop;
+  map<string, string> values;
+  auto original = g_getenv("XDG_CURRENT_DESKTOP");
+  string saved = original ? original : "";
+  setenv("XDG_CURRENT_DESKTOP", "KDE", 1);
+  values["httpProxy"] = "http://prior.example 8888";
+  values["ProxyType"] = "2";
+  auto before = values;
+  bool fail = true;
+  desktop.execute = [&](vector<string> args) -> string {
+    if (args[0] == "dbus-send")
+      return {};
+    auto key = args.at(6);
+    if (args[0].find("kreadconfig") == 0)
+      return (values.count(key) ? values[key] : args.back()) + "\n";
+    if (fail && key == "socksProxy")
+      throw Error("write failed");
+    if (args.back() == "--delete")
+      values.erase(key);
+    else
+      values[key] = args.back();
+    return {};
+  };
+  try {
+    desktop.set(7890);
+    assert(false);
+  } catch (const Error &) {
+  }
+  assert(!desktop.active && values == before);
+  fail = false;
+  desktop.set(7890);
+  desktop.set(7891);
+  assert(values.at("httpProxy") == "http://127.0.0.1 7891");
+  values["socksProxy"] = "socks://edited.example 9876";
+  desktop.set(0);
+  before["socksProxy"] = values.at("socksProxy");
+  assert(before == values &&
+         before.at("socksProxy") == "socks://edited.example 9876");
+  if (original)
+    setenv("XDG_CURRENT_DESKTOP", saved.c_str(), 1);
+  else
+    unsetenv("XDG_CURRENT_DESKTOP");
+}
 int main(int argc, char **) {
+  checkDesktopRollback();
   umask(0077);
   curl_global_init(CURL_GLOBAL_DEFAULT);
   assert(!trusted("https://127.0.0.1") && !trusted("http://bad.example") &&
@@ -17,10 +62,54 @@ external-controller: 0.0.0.0:4444
   assert(Client::notice(R"({"version":"3.1.0"})", "3.1.0").empty());
   assert(
       Client::notice(
+          R"({"version":"3.1.0","body":"common","platforms":{"linux":{"version":"4.0"}}})",
+          "3.1.0") == "上游版本变化 · 4.0\ncommon\n");
+  ResumeDetector resume;
+  assert(!resume.sample(4000, 3000));
+  assert(!resume.sample(6000, 5000));
+  assert(resume.sample(15000, 5100));
+  assert(!resume.sample(15100, 5200));
+  assert(Services::fromConfig(parse(R"({"Customer":"file:///tmp/x"})").get())
+             .customer.empty());
+  assert(
+      Client::notice(
           R"({"version":"3.2","body":"changed","download_url":"https://example.com"})",
           "3.1.0") == "上游版本变化 · 3.2\nchanged\nhttps://example.com");
   assert(sha("abc") ==
          "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+  int attempts = 0;
+  auto delays = Client::probeDelay("", "A/B", {}, [&](string path) {
+    assert(path.find("A%2FB") != string::npos);
+    if (++attempts == 1)
+      throw HttpError(504);
+    assert(path.find("gstatic") != string::npos);
+    return parse(R"({"delay":89})");
+  });
+  assert(attempts == 2 && delays.at("A/B") == 89);
+  auto timeout = Client::probeDelay(
+      "", "node", {}, [](string) -> Json { throw HttpError(504); });
+  assert(timeout.at("node") == 0);
+  auto partial = Client::probeDelay(
+      "group", "", {"a", "b"}, [](string) { return parse(R"({"b":126})"); });
+  attempts = 0;
+  auto recovered = Client::probeDelay("group", "", {"a", "b"}, [&](string) {
+    return parse(++attempts == 1 ? R"({"a":45})" : R"({"a":0,"b":80})");
+  });
+  assert(attempts == 2 && recovered.at("a") == 45 && recovered.at("b") == 80);
+  attempts = 0;
+  auto complete = Client::probeDelay("group", "", {"a"}, [&](string) {
+    ++attempts;
+    return parse(R"({"a":45})");
+  });
+  assert(attempts == 1 && complete.at("a") == 45);
+  assert(partial.at("a") == 0 && partial.at("b") == 126);
+  try {
+    Client::probeDelay("", "node", {},
+                       [](string) -> Json { throw HttpError(401); });
+    assert(false);
+  } catch (HttpError &e) {
+    assert(e.status == 401);
+  }
   Options o;
   o.port = 18791;
   auto yaml = runtimeYaml(sample, o, "abc");
@@ -47,6 +136,19 @@ external-controller: 0.0.0.0:4444
         data / "settings.json",
         R"({"custom_hosts":["https://test.example"],"subscribe_user_agent":"FreeCatTest","component_update_days":4,"unknown":42})");
     Client c;
+    assert(!c.autoConnect && !c.autostart.enabled());
+    c.autostart.set(true);
+    assert(c.autostart.enabled());
+    c.autostart.set(false);
+    assert(!fs::exists(c.autostart.path));
+    save(c.autostart.path, "custom");
+    try {
+      c.autostart.set(true);
+      assert(false);
+    } catch (const Error &) {
+    }
+    assert(readFile(c.autostart.path) == "custom");
+    fs::remove(c.autostart.path);
     assert(c.baseline == "3.1.0" && c.interval == 4 && c.custom.size() == 1 &&
            c.ua == "FreeCatTest" && c.options.port == 7890);
     auto fixture = dir / "updates";
@@ -106,11 +208,26 @@ external-controller: 0.0.0.0:4444
     auto saved = parse(readFile(data / "settings.json"));
     assert(num(saved.get(), "unknown") == 42 &&
            val(saved.get(), "subscribe_user_agent") == "FreeCatTest");
-    c.start();
+    c.startSession();
+    auto tunConfig = c.api("/configs");
+    assert(field(field(tunConfig.get(), "tun"), "enable") &&
+           !num(field(tunConfig.get(), "tun"), "enable"));
     cout << str(c.api("/version").get()) << endl;
     c.select("Test", "DIRECT");
     c.list();
     assert(c.groups.at("Test").current == "DIRECT");
+    auto original = readFile(c.run);
+    auto before = chrono::steady_clock::now();
+    c.changeMode("direct");
+    assert(val(c.api("/configs").get(), "mode") == "direct");
+    assert(readFile(c.run) == original);
+    assert(val(parse(readFile(data / "settings.json")).get(), "mode") ==
+           "direct");
+    cout << "Mode PATCH and verification: "
+         << chrono::duration_cast<chrono::milliseconds>(
+                chrono::steady_clock::now() - before)
+                .count()
+         << " ms" << endl;
     o.mode = "global";
     c.apply(o);
     assert(val(c.api("/configs").get(), "mode") == "global");
@@ -122,6 +239,113 @@ external-controller: 0.0.0.0:4444
     }
     assert(readFile(c.raw) == sample);
     c.stop();
+    c.host = "https://old.example";
+    c.custom = {"https://old.example", "https://new.example"};
+    int probes = 0, requests = 0, downloads = 0;
+    int response = 200;
+    auto good = readFile(c.raw);
+    c.send = [&](string url, string method, string body, string auth,
+                 string agent) -> Response {
+      if (method == "POST") {
+        assert(url == "https://old.example/api/v1/passport/auth/login");
+        auto credentials = parse(body);
+        assert(auth.empty() &&
+               val(credentials.get(), "email") == "demo@example.invalid" &&
+               val(credentials.get(), "password") == "test");
+        return Response{R"({"data":{"auth_data":"test-session"}})"};
+      }
+      assert(method == "GET" && body.empty());
+      if (url == "https://new.example/api/v1/guest/comm/config") {
+        ++probes;
+        return Response{R"({"data":{}})"};
+      }
+      if (url == "https://sub.example/config") {
+        ++downloads;
+        assert(auth.empty() && agent == "FreeCatTest");
+        if (response == 0)
+          return Response{"  <!DOCTYPE html>"};
+        if (response != 200)
+          throw HttpError(response);
+        Response r{good};
+        r.hours = 6;
+        return r;
+      }
+      ++requests;
+      assert(auth == "Authorization: test-session");
+      if (url == "https://old.example/api/v1/user/getSubscribe")
+        throw TransportError(CURLE_OPERATION_TIMEDOUT);
+      assert(url == "https://new.example/api/v1/user/getSubscribe");
+      return Response{
+          R"({"data":{"subscribe_url":"https://sub.example/config","u":1,"d":2,"transfer_enable":10}})"};
+    };
+    c.login("demo@example.invalid", "test");
+    assert(c.jwt == "test-session");
+    fs::remove(c.cfg / "auth.json");
+    save(c.raw, "not a profile");
+    c.startSession();
+    assert(c.pid && readFile(c.raw) == good && c.usedBytes == 3 &&
+           c.totalBytes == 10);
+    assert(c.due - c.lastRefresh >= 21600 && probes == 1 && requests == 2 &&
+           downloads == 1);
+    assert(val(parse(readFile(data / "settings.json")).get(), "last_gateway") ==
+           "https://new.example");
+    c.resumeSession(false, false);
+    assert(c.pid && downloads == 1);
+    c.stop();
+    c.resumeSession(false, false);
+    assert(!c.pid);
+    auto priorCos = c.cos;
+    c.cos = "invalid";
+    auto diagnosis = c.diagnostics();
+    assert(diagnosis.find("本地订阅　格式正常") != string::npos &&
+           diagnosis.find("test-session") == string::npos);
+    c.cos = priorCos;
+    assert(probes == 2);
+    for (int status : {403, 567, 0}) {
+      response = status;
+      try {
+        c.refresh();
+        assert(false);
+      } catch (const Error &e) {
+        assert(string(e.what()).find(status ? to_string(status) : "网页") !=
+               string::npos);
+      }
+      assert(readFile(c.raw) == good && c.due > time(nullptr) && probes == 2);
+    }
+    for (int status : {403, 567, 429}) {
+      int calls = 0;
+      c.send = [&](string, string, string, string, string) -> Response {
+        ++calls;
+        throw HttpError(status);
+      };
+      try {
+        c.refresh();
+        assert(false);
+      } catch (const HttpError &e) {
+        assert(e.status == status && calls == 1);
+      }
+    }
+    int posts = 0;
+    c.send = [&](string, string method, string, string, string) -> Response {
+      assert(method == "POST");
+      ++posts;
+      throw TransportError(CURLE_OPERATION_TIMEDOUT);
+    };
+    try {
+      c.login("demo@example.invalid", "test");
+      assert(false);
+    } catch (const TransportError &) {
+      assert(posts == 1 && c.host.empty());
+    }
+    c.options.tun = true;
+    c.preferTun = true;
+    c.stop();
+    c.persist();
+    assert(!c.options.tun &&
+           num(parse(readFile(data / "settings.json")).get(), "prefer_tun"));
+    c.preferTun = false;
+    c.jwt.clear();
+    cout << "Recovery and subscription checks passed" << endl;
     c.custom.clear();
     json_object_object_add(c.settings.get(), "custom_hosts",
                            json_object_new_array());

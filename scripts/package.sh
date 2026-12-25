@@ -3,7 +3,8 @@ set -eu
 cd "$(dirname "$0")/.."
 mkdir -p dist
 arch=$(dpkg --print-architecture)
-out="dist/freecat_1.3.0_${arch}.deb"
+version=1.4.0
+out="dist/freecat_${version}_${arch}.deb"
 stage=$(mktemp -d)
 chmod 755 "$stage"
 trap 'rm -rf -- "$stage"' EXIT
@@ -15,7 +16,7 @@ install -Dm644 README.md "$stage/usr/share/doc/freecat/README.md"
 mkdir "$stage/DEBIAN"
 cat > "$stage/DEBIAN/control" <<EOF
 Package: freecat
-Version: 1.3.0
+Version: $version
 Architecture: $arch
 Maintainer: FreeCat Linux <local@localhost>
 Section: net
@@ -26,4 +27,5 @@ Description: Native GTK desktop client for FreeCat and Mihomo
 EOF
 dpkg-deb --root-owner-group -Zgzip --build "$stage" "$out"
 dpkg-deb --contents "$out"
+(cd dist && sha256sum "${out##*/}" > "${out##*/}.sha256")
 tar czf dist/FreeCat-native-source.tar.gz Makefile README.md .gitignore src/*.hpp src/freecat.cpp tests/*.cpp assets/freecat.desktop assets/freecat.svg scripts/package.sh docs/overview.png docs/dark.png

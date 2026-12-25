@@ -33,11 +33,19 @@ int main(int argc, char **argv) {
   w.client.email = "demo@example.invalid";
   w.client.jwt = "demo";
   w.client.due = time(nullptr) + 3600;
-  w.client.plan = "剩余 78.23 GiB    已用 14.90 / 93.13 GiB    ·    不限时";
-  w.client.fraction = .84;
-  w.client.hasPlan = true;
-  w.client.usedBytes = 16000000000;
-  w.client.totalBytes = 100000000000;
+  w.client.readPlan(parse(R"({"transfer_enable":0})").get());
+  w.render();
+  assert(string(gtk_label_get_text(GTK_LABEL(w.usage))).find("总额度未知") !=
+         string::npos);
+  w.client.readPlan(
+      parse(
+          R"({"plan":{"name":"标准套餐"},"transfer_enable":100000000000,"u":6000000000,"d":10000000000,"expired_at":null})")
+          .get());
+  w.render();
+  assert(
+      string(gtk_label_get_text(GTK_LABEL(w.usage))).find("剩余 78.23 GiB") ==
+      0);
+  assert(string(gtk_label_get_text(GTK_LABEL(w.expiry))) == "不限时");
   w.client.lastRefresh = time(nullptr);
   w.client.expires = time(nullptr) + 86400 * 32;
   assert(quality(149) == "good" && quality(150) == "warn" &&
@@ -48,6 +56,12 @@ int main(int argc, char **argv) {
   if (getenv("FREECAT_TEST_PROXY")) {
     assert(string(g_getenv("GSETTINGS_BACKEND")) == "keyfile");
     assert(string(g_getenv("XDG_CURRENT_DESKTOP")) == "GNOME");
+    command({"gsettings", "set", "org.gnome.system.proxy.http", "host",
+             "'prior.example'"});
+    command(
+        {"gsettings", "set", "org.gnome.system.proxy.http", "port", "8123"});
+    command({"gsettings", "set", "org.gnome.system.proxy", "ignore-hosts",
+             "['prior.example']"});
     gtk_button_clicked(GTK_BUTTON(w.quick));
     while (w.job.valid())
       gtk_main_iteration();
@@ -60,11 +74,25 @@ int main(int argc, char **argv) {
   }
   assert(app_indicator_get_menu(w.indicator));
   assert(app_indicator_get_status(w.indicator) == APP_INDICATOR_STATUS_ACTIVE);
+  promise<Client::Measurements> delayed;
+  w.testing = delayed.get_future();
+  w.testGeneration = w.client.generation;
+  w.testNode = "Local";
+  gtk_button_clicked(GTK_BUTTON(w.modes[2]));
+  assert(gtk_style_context_has_class(gtk_widget_get_style_context(w.modes[2]),
+                                     "active"));
+  gtk_button_clicked(GTK_BUTTON(w.modes[1]));
   gtk_button_clicked(GTK_BUTTON(w.modes[0]));
+  assert(gtk_style_context_has_class(gtk_widget_get_style_context(w.modes[0]),
+                                     "active"));
   assert(w.job.valid());
   while (w.job.valid())
     gtk_main_iteration();
   assert(w.client.options.mode == "rule");
+  assert(val(w.client.api("/configs").get(), "mode") == "rule");
+  delayed.set_value({{"Local", 87}});
+  w.finishTest();
+  assert(w.client.delays.at("Local") == 87);
   assert(!w.client.exited());
   w.next = time(nullptr) + 60;
   while (w.meter.valid())
@@ -105,15 +133,88 @@ int main(int argc, char **argv) {
   w.render();
   w.switchPage(1);
   assert(w.columns == 2);
+  assert(!gtk_window_get_decorated(GTK_WINDOW(w.win)));
+  auto settle = [] {
+    for (int i = 0; i < 25; i++) {
+      while (gtk_events_pending())
+        gtk_main_iteration();
+      usleep(10000);
+    }
+  };
   gtk_entry_set_text(GTK_ENTRY(w.search), "no-such-node");
+  settle();
   assert(gtk_widget_get_visible(w.empty));
   gtk_entry_set_text(GTK_ENTRY(w.search), "");
+  settle();
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(w.sortBy), true);
   assert(!gtk_widget_get_visible(w.empty));
   snapshot("nodes-check.png");
   gtk_combo_box_set_active(GTK_COMBO_BOX(w.theme), 2);
   w.switchPage(2);
+  for (auto widget : {w.atLogin, w.autoConnect}) {
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(widget), true);
+    assert(widget == w.atLogin
+               ? w.client.autostart.enabled()
+               : num(parse(readFile(w.client.cfg / "settings.json")).get(),
+                     "auto_connect") == 1);
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(widget), false);
+  }
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(w.tunPreference), true);
+  assert(w.client.preferTun && !w.client.options.tun);
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(w.tunPreference), false);
+  assert(!w.client.preferTun && !w.client.options.tun);
   snapshot("settings-check.png");
+  assert(!w.job.valid());
+  w.services = Services::fromConfig(
+      parse(
+          R"({"notice":1,"OnlineTicket":1,"Customer":"https://help.example","InviteLink":"https://invite.example/?code=","TrafficDetails":0})")
+          .get());
+  w.client.host = "https://test.example";
+  int submitted = 0;
+  w.client.send = [&](string url, string method, string body, string auth,
+                      string) -> Response {
+    assert(auth == "Authorization: demo");
+    if (method == "POST") {
+      auto j = parse(body);
+      assert(val(j.get(), "message") == "sample message");
+      assert(url == "https://test.example/api/v1/user/ticket/reply" &&
+             num(j.get(), "id") == 7);
+      ++submitted;
+      return Response{R"({"data":true})"};
+    }
+    if (url.find("notice/fetch") != string::npos)
+      return Response{
+          R"({"data":[{"title":"测试公告","content":"sample notice"}]})"};
+    if (url.find("ticket/fetch?id=7") != string::npos)
+      return Response{
+          R"({"data":{"message":[{"message":"测试回复","is_me":0}]}})"};
+    assert(url.find("ticket/fetch") != string::npos);
+    return Response{R"({"data":[{"id":7,"subject":"测试工单"}]})"};
+  };
+  w.render();
+  assert(gtk_widget_get_visible(w.support) &&
+         !gtk_widget_get_visible(w.trafficDetails));
+  auto waitForJob = [&] {
+    while (w.job.valid())
+      gtk_main_iteration();
+  };
+  gtk_button_clicked(GTK_BUTTON(w.notices));
+  waitForJob();
+  assert(gtk_widget_get_visible(w.serviceScroll));
+  gtk_button_clicked(GTK_BUTTON(w.tickets));
+  waitForJob();
+  assert(w.ticketIds.size() == 1);
+  gtk_combo_box_set_active(GTK_COMBO_BOX(w.ticketChoice), 1);
+  waitForJob();
+  assert(w.selectedTicket() == 7 && !gtk_widget_get_visible(w.ticketTitle));
+  gtk_widget_grab_focus(w.ticketMessage);
+  snapshot("support-check.png");
+  gtk_entry_set_text(GTK_ENTRY(w.ticketMessage), "sample message");
+  gtk_button_clicked(GTK_BUTTON(w.ticketSend));
+  waitForJob();
+  assert(submitted == 1 && entry(w.ticketMessage).empty());
+  assert(w.logText().find("sample message") == string::npos);
+  cout << "Startup preferences and service checks passed" << endl;
   w.switchPage(3);
   w.log("未检测到 TUN 权限（测试）", "WARN");
   gtk_combo_box_set_active(GTK_COMBO_BOX(w.level), 2);
@@ -128,12 +229,22 @@ int main(int argc, char **argv) {
   snapshot("wide-check.png");
   assert(w.columns == 3);
   if (getenv("FREECAT_TEST_PROXY")) {
+    command({"gsettings", "set", "org.gnome.system.proxy.https", "host",
+             "'edited.example'"});
     gtk_menu_item_activate(GTK_MENU_ITEM(w.trayConnect));
     while (w.job.valid())
       gtk_main_iteration();
     assert(!w.client.pid && !w.connected());
     assert(command({"gsettings", "get", "org.gnome.system.proxy", "mode"})
                .find("none") != string::npos);
+    assert(command({"gsettings", "get", "org.gnome.system.proxy.http",
+                    "host"}) == "'prior.example'\n");
+    assert(command({"gsettings", "get", "org.gnome.system.proxy.http",
+                    "port"}) == "8123\n");
+    assert(command({"gsettings", "get", "org.gnome.system.proxy.https",
+                    "host"}) == "'edited.example'\n");
+    assert(command({"gsettings", "get", "org.gnome.system.proxy",
+                    "ignore-hosts"}) == "['prior.example']\n");
     cout << "Connection and tray disconnect passed" << endl;
   }
   // Simulate the desktop host attaching and disappearing on a headless display.
@@ -148,6 +259,15 @@ int main(int argc, char **argv) {
                         FALSE);
   assert(gtk_widget_get_visible(w.win));
   cout << "Tray visibility checks passed" << endl;
+  if (!w.client.pid) {
+    gtk_button_clicked(GTK_BUTTON(w.power));
+    w.switchPage(3);
+    assert(gtk_widget_is_sensitive(w.logView));
+    while (w.job.valid())
+      gtk_main_iteration();
+    assert(w.client.pid && !w.client.groups.empty());
+    w.client.stop();
+  }
   gtk_window_close(GTK_WINDOW(w.win));
   gtk_main();
   w.client.stop();
