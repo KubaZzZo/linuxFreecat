@@ -1,8 +1,19 @@
 # FreeCat Linux · 自由猫
 
-适用于 Linux 桌面的非官方自由猫客户端。使用 C++17 和 GTK 3 构建，调用 [Mihomo](https://github.com/MetaCubeX/mihomo) 管理代理。可在原生窗口中登录账号、查看套餐、选择节点和切换系统代理。
+适用于 Linux 桌面的非官方自由猫客户端。使用 Linux 版 [Mihomo](https://github.com/MetaCubeX/mihomo) 直接连接订阅节点，无需运行 Windows 客户端。界面使用 C++17 和 GTK 3 构建。
 
-**本地构建版本 1.6.0** · [已发布版本](https://github.com/KubaZzZo/linuxFreecat/releases) · [反馈问题](https://github.com/KubaZzZo/linuxFreecat/issues)
+[![下载最新版](https://img.shields.io/github/v/release/KubaZzZo/linuxFreecat?style=for-the-badge&label=%E4%B8%8B%E8%BD%BD%E6%9C%80%E6%96%B0%E7%89%88&color=087F70)](https://github.com/KubaZzZo/linuxFreecat/releases/latest)
+[![直接下载 v1.6.0 DEB 安装包](https://img.shields.io/badge/DEB-v1.6.0%20amd64-087F70?style=for-the-badge&logo=ubuntu&logoColor=white)](https://github.com/KubaZzZo/linuxFreecat/releases/download/v1.6.0/freecat_1.6.0_amd64.deb)
+[![下载 v1.6.0 源码包](https://img.shields.io/badge/Source-v1.6.0-475569?style=for-the-badge&logo=github&logoColor=white)](https://github.com/KubaZzZo/linuxFreecat/releases/download/v1.6.0/FreeCat-native-source-1.6.0.tar.gz)
+
+**Ubuntu 24.04 及以上 · amd64**　[安装与校验](#安装) · [快速上手](#快速上手) · [历史版本](https://github.com/KubaZzZo/linuxFreecat/releases) · [反馈问题](https://github.com/KubaZzZo/linuxFreecat/issues)
+
+## 主要功能
+
+- **一键连接**　登录后同步订阅，在概览查看套餐余量和实时网速，按需开启系统代理或 TUN。
+- **[自动选线](#自动匹配可用节点)**　优先保留当前可用节点，连接失败时并行测速，从通过检测的候选中选择延迟最低的节点。
+- **[后台检测与重连](#后台检测与自动重连)**　启用自动选线并连接后，每分钟检测当前匹配节点。连续两次失败时重新选线，内核意外退出时自动重连。
+- **托盘控制**　收起窗口后继续运行，可从托盘连接、断开或取消重连。
 
 ![浅色模式下的客户端概览](docs/overview.png)
 
@@ -13,13 +24,13 @@
 
 </details>
 
-截图使用示例账号、模拟套餐与流量数据。项目不提供账号、订阅或代理节点。
+截图使用示例账号及模拟数据。使用时需自备账号和有效订阅。
 
 ## 安装
 
 当前预编译包面向 **Ubuntu 24.04 及以上的 amd64 桌面**。请先用 `dpkg --print-architecture` 确认架构。其他发行版或 ARM64 设备可参考[源码构建](#源码构建)。
 
-将本地构建的安装包和对应的 .sha256 校验文件放在同一目录，在该目录执行以下命令。校验结果应显示 `OK` 或“成功”。
+下载 [v1.6.0 安装包](https://github.com/KubaZzZo/linuxFreecat/releases/download/v1.6.0/freecat_1.6.0_amd64.deb) 和 [SHA-256 校验文件](https://github.com/KubaZzZo/linuxFreecat/releases/download/v1.6.0/freecat_1.6.0_amd64.deb.sha256)，放在同一目录。以下命令会先校验文件，通过后再安装或升级。
 
 ```sh
 sha256sum -c freecat_1.6.0_amd64.deb.sha256 && sudo apt install ./freecat_1.6.0_amd64.deb
@@ -30,7 +41,7 @@ sha256sum -c freecat_1.6.0_amd64.deb.sha256 && sudo apt install ./freecat_1.6.0_
 ## 快速上手
 
 1. 使用已有账号登录，等待订阅同步和内核启动。
-2. 在「节点」中选择策略组并测速，点选想使用的节点。
+2. 在「节点」中手动测速并选择节点，或在「设置 → 协议与网关」启用[自动选线](#自动匹配可用节点)。自动选线默认关闭，请确认信任内置入口后再启用。
 3. 回到「概览」，选择规则或全局模式，点击「一键连接」。需要后台运行时，点击「收至托盘」。
 4. 用完后点击「断开连接」，或者从托盘菜单退出程序。
 
@@ -40,7 +51,7 @@ sha256sum -c freecat_1.6.0_amd64.deb.sha256 && sudo apt install ./freecat_1.6.0_
 | --- | --- |
 | 概览 | 查看套餐用量、到期日和最近 60 秒的网速，切换系统代理、TUN 和代理模式 |
 | 节点 | 搜索节点、查看协议、单点或整组测速、按延迟排序 |
-| 设置 | 调整网络端口与主题，管理网关，独立更新内核和 Geo 数据 |
+| 设置 | 启用自动选线、重新优选节点、诊断网络，调整端口与主题，更新内核和 Geo 数据 |
 | 日志 | 筛选、搜索、暂停滚动及复制客户端事件 |
 
 ## 使用注意事项
