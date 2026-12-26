@@ -113,6 +113,64 @@ external-controller: 0.0.0.0:4444
   Options o;
   o.port = 18791;
   auto yaml = runtimeYaml(sample, o, "abc");
+  assert(yaml.find(relayName) == string::npos);
+  auto forwarded = runtimeYaml(sample, o, "abc", "Test");
+  assert(yaml.find("keep-alive-interval: 30") != string::npos);
+  assert(yaml.find("sniffer:\n  enable: false") != string::npos);
+  assert(yaml.find("QUICGoDisableECN: true") != string::npos);
+  assert(yaml.find("inet6-address") == string::npos);
+  auto tunOptions = o;
+  tunOptions.tun = true;
+  auto tunYaml = runtimeYaml(sample, tunOptions, "abc");
+  assert(tunYaml.find("inet6-address: ['fdfe:dcba:9876::1/126']") != string::npos);
+  assert(tunYaml.find("dns-hijack: ['any:53']") != string::npos);
+  const string profile = R"(dns:
+  listen: 127.0.0.1:1053
+  default-nameserver: [https://resolver.invalid/dns-query]
+  proxy-server-nameserver: [https://first.invalid/dns-query, https://second.invalid/dns-query]
+  respect-rules: true
+proxies:
+  - {name: Test, type: trojan, server: example.invalid, port: 443, password: dummy, sni: test.invalid, skip-cert-verify: true, udp: false}
+)";
+  auto kept = runtimeYaml(profile, o, "abc");
+  for (auto item : {"listen: 127.0.0.1:1053", "respect-rules: true",
+                    "use-system-hosts: true", "https://resolver.invalid/dns-query",
+                    "sni: test.invalid", "skip-cert-verify: true", "udp: false"})
+    assert(kept.find(item) != string::npos);
+  auto second = kept.find("https://second.invalid/dns-query");
+  assert(second != string::npos && kept.find("https://first.invalid/dns-query") < second);
+  auto custom = runtimeYaml("keep-alive-interval: 45\nsniffer: {enable: true}\n"
+                            "dns: {use-system-hosts: false}\n" + sample, o, "abc");
+  assert(custom.find("use-system-hosts: false") != string::npos &&
+         custom.find("use-system-hosts: true") == string::npos);
+  assert(custom.find("keep-alive-interval: 45") != string::npos &&
+         custom.find("keep-alive-interval: 30") == string::npos);
+  assert(custom.find("sniffer: {enable: true}") != string::npos);
+  for (const string key : {"tcp-concurrent", "unified-delay"}) {
+    for (const auto *config : {&yaml, &forwarded})
+      assert(config->find(key + ": true") != string::npos);
+    auto disabled = runtimeYaml(key + ": false\n" + sample, o, "abc");
+    assert(disabled.find(key + ": false") != string::npos);
+    assert(disabled.find(key + ": true") == string::npos);
+  }
+  assert(forwarded.find(relayName) != string::npos &&
+         forwarded.find("port: 7892") != string::npos);
+  for (int i = 0; i < 4; i++) {
+    Options invalid = o;
+    if (i == 0)
+      invalid.port = 7892;
+    if (i == 1)
+      invalid.tun = true;
+    if (i == 2)
+      invalid.lan = true;
+    if (i == 3)
+      invalid.mode = "global";
+    try {
+      runtimeYaml(sample, invalid, "abc", "Test");
+      assert(false);
+    } catch (const Error &) {
+    }
+  }
   assert(yaml.find("0.0.0.0") == string::npos &&
          yaml.find("allow-lan: false") != string::npos);
   try {
@@ -217,6 +275,24 @@ external-controller: 0.0.0.0:4444
     c.list();
     assert(c.groups.at("Test").current == "DIRECT");
     auto original = readFile(c.run);
+    auto goodExit = [](int) -> Client::ExitChecks { return {"通过", "通过"}; };
+    auto brokenExit = [](int port) -> Client::ExitChecks {
+      return {port == 7892 ? "通过" : "失败", "失败"};
+    };
+    try {
+      c.toggleRelay("Test", brokenExit);
+      assert(false);
+    } catch (const Error &) {
+    }
+    assert(c.relayGroup.empty() && c.pid &&
+           c.groups.at("Test").current == "DIRECT");
+    c.toggleRelay("Test", goodExit);
+    assert(c.groups.at("Test").current == relayName &&
+           c.protocols.count(relayName));
+    assert(readFile(c.run) == original && readFile(c.raw) == sample);
+    c.toggleRelay("Test", goodExit);
+    assert(!c.protocols.count(relayName) &&
+           c.groups.at("Test").current == "DIRECT");
     auto before = chrono::steady_clock::now();
     c.changeMode("direct");
     assert(val(c.api("/configs").get(), "mode") == "direct");

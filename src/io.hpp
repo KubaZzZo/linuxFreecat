@@ -113,6 +113,7 @@ struct Response {
   size_t limit = 8 << 20;
   int hours = 24;
   bool stream = false;
+  long status = 0;
 };
 size_t receive(char *p, size_t a, size_t b, void *v) {
   auto &r = *static_cast<Response *>(v);
@@ -209,5 +210,6 @@ Response request(string url, string method = "GET", string body = "",
     throw TransportError(rc);
   if (status < 200 || status >= 300)
     throw HttpError(status);
+  r.status = status;
   return r;
 }

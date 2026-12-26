@@ -24,6 +24,7 @@ struct Client {
   Options options;
   bool preferTun = false;
   bool autoConnect = false;
+  string relayGroup, preRelayNode;
   Autostart autostart;
   pid_t pid = 0;
   Desktop desktop;
@@ -363,6 +364,8 @@ struct Client {
     using Error::Error;
   };
   void apply(Options next, string source = "") {
+    if (!relayGroup.empty() && (next.tun || next.lan || next.port == 7892))
+      throw Error("请先关闭临时 Windows 转发");
     bool update = !source.empty();
     if (!update)
       source = readFile(raw);
@@ -411,6 +414,8 @@ struct Client {
     if (update)
       save(raw, source);
     options = next;
+    relayGroup.clear();
+    preRelayNode.clear();
     persist();
     if (desktop.active)
       desktop.set(next.port);
@@ -504,6 +509,8 @@ struct Client {
     groups.at(group).current = node;
   }
   void changeMode(const string &mode) {
+    if (!relayGroup.empty() && mode != "rule")
+      throw Error("请先关闭临时 Windows 转发");
     if (mode != "direct" && mode != "rule" && mode != "global")
       throw Error("未知代理模式");
     string old = options.mode;
@@ -584,6 +591,8 @@ struct Client {
     return true;
   }
   void stop() {
+    relayGroup.clear();
+    preRelayNode.clear();
     options.tun = false;
     if (pid) {
       kill(pid, SIGTERM);
@@ -650,6 +659,79 @@ struct Client {
     else
       list();
   }
+  static string checkExit(int port, const string &url) {
+    try {
+      auto r = request(url, "GET", "", "", false, "FreeCat", port);
+      return r.status == 204 && r.data.empty() ? "通过" : "响应异常";
+    } catch (const TransportError &e) {
+      if (e.code == CURLE_COULDNT_CONNECT)
+        return "本地端口拒绝连接";
+      if (e.code == CURLE_OPERATION_TIMEDOUT)
+        return "连接超时";
+      if (e.code == CURLE_SSL_CONNECT_ERROR)
+        return "TLS 握手中断";
+      return e.what();
+    } catch (const Error &e) {
+      return e.what();
+    }
+  }
+  using ExitChecks = pair<string, string>;
+  static ExitChecks checkNetwork(int port) {
+    auto google = async(launch::async, checkExit, port,
+                        "https://www.gstatic.com/generate_204");
+    auto cloudflare = checkExit(port, "https://cp.cloudflare.com/generate_204");
+    return {google.get(), cloudflare};
+  }
+  static bool reachable(const ExitChecks &result) {
+    return result.first == "通过" || result.second == "通过";
+  }
+  void toggleRelay(string group,
+                   const function<ExitChecks(int)> &probe = checkNetwork) {
+    if (!pid)
+      throw Error("请先启动内核");
+    auto reload = [&](const string &target) {
+      auto yaml = runtimeYaml(readFile(raw), options, secret, target);
+      api("/configs?force=true", "PUT", object({{"payload", yaml}}));
+      list();
+    };
+    auto restore = [&] {
+      auto old = relayGroup, node = preRelayNode;
+      reload("");
+      relayGroup.clear();
+      preRelayNode.clear();
+      if (groups.count(old))
+        select(old, node);
+    };
+    if (!relayGroup.empty()) {
+      restore();
+      return;
+    }
+    if (group == "GLOBAL" || !groups.count(group) ||
+        !groups.at(group).selectable)
+      throw Error("请先在节点页选择订阅中的手动策略组");
+    if (options.port == 7892 || options.tun || options.lan ||
+        options.mode != "rule")
+      throw Error("需要规则模式，关闭 TUN 和局域网，并避开 7892 端口");
+    if (!reachable(probe(7892)))
+      throw Error("本机 7892 出站验证失败，未切换");
+    auto old = groups.at(group).current;
+    relayGroup = group;
+    preRelayNode = old;
+    try {
+      reload(group);
+      select(group, relayName);
+      if (!reachable(probe(options.port)))
+        throw Error("转发验证失败，已恢复原节点");
+    } catch (...) {
+      try {
+        restore();
+      } catch (...) {
+        stop();
+        throw Error("恢复原配置失败，已停止内核");
+      }
+      throw;
+    }
+  }
   string diagnostics() {
     string report;
     auto check = [&](string title, auto test) {
@@ -698,13 +780,17 @@ struct Client {
       return num(j.get(), "mixed-port") == options.port ? "端口配置正常"
                                                         : "端口不一致";
     });
-    check("代理出站", [&] {
-      if (!pid)
-        return "未测试";
-      auto r = request("https://www.gstatic.com/generate_204", "GET", "", "",
-                       false, "FreeCat", options.port);
-      return r.data.empty() ? "连通" : "返回非空内容";
-    });
+    if (pid) {
+      auto results = checkNetwork(options.port);
+      report += "混合端口 · Google　" + results.first +
+                "\n混合端口 · Cloudflare　" + results.second + "\n";
+      if (!relayGroup.empty() && groups.count(relayGroup) &&
+          groups.at(relayGroup).current == relayName)
+        report += "当前策略组使用 Windows 转发，不能据此判断订阅节点可用\n";
+      if (!reachable(results))
+        report += "两个出站测试均失败，请在节点页测速并检查线路\n";
+    } else
+      report += "代理出站　未测试\n";
     return report;
   }
   void setTun(bool enabled) {

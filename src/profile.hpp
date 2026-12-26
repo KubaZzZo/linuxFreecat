@@ -6,7 +6,9 @@ struct Options {
   string mode = "rule";
   bool tun = false, lan = false;
 };
-string runtimeYaml(const string &raw, const Options &o, const string &secret) {
+const string relayName = "WSL · Windows FreeCat (7892)";
+string runtimeYaml(const string &raw, const Options &o, const string &secret,
+                   const string &relayGroup = {}) {
   if (o.port < 1024 || o.port > 65535 || o.port == 9090)
     throw Error("混合端口无效");
   if (o.mode != "rule" && o.mode != "global" && o.mode != "direct")
@@ -29,8 +31,11 @@ string runtimeYaml(const string &raw, const Options &o, const string &secret) {
   set<string> allowed = {"proxies",        "proxy-groups",    "rules",
                          "rule-providers", "proxy-providers", "dns",
                          "hosts",          "sniffer",         "geodata-mode",
-                         "ipv6",           "sub-rules"};
+                         "ipv6",           "sub-rules",       "keep-alive-interval"};
   bool proxies = false;
+  map<string, string> networkOptions = {{"tcp-concurrent", "true"},
+                                        {"unified-delay", "true"}};
+  int proxyList = 0, groupList = 0;
   auto &pairs = root->data.mapping.pairs;
   pairs.top = remove_if(pairs.start, pairs.top, [&](yaml_node_pair_t pair) {
     auto k = node(pair.key);
@@ -38,17 +43,21 @@ string runtimeYaml(const string &raw, const Options &o, const string &secret) {
       return true;
     string name = (char *)k->data.scalar.value;
     auto v = node(pair.value);
+    if (auto it = networkOptions.find(name); it != networkOptions.end()) {
+      if (v->type == YAML_SCALAR_NODE) {
+        string value = (char *)v->data.scalar.value;
+        if (value == "true" || value == "false")
+          it->second = value;
+      }
+      return true;
+    }
+    if (name == "proxies")
+      proxyList = pair.value;
+    if (name == "proxy-groups")
+      groupList = pair.value;
     if (name == "proxies")
       proxies = v->type == YAML_SEQUENCE_NODE &&
                 v->data.sequence.items.top > v->data.sequence.items.start;
-    if (name == "dns" && v->type == YAML_MAPPING_NODE) {
-      auto &dns = v->data.mapping.pairs;
-      dns.top = remove_if(dns.start, dns.top, [&](auto item) {
-        auto key = node(item.key);
-        return key->type == YAML_SCALAR_NODE &&
-               string((char *)key->data.scalar.value) == "listen";
-      });
-    }
     return !allowed.count(name);
   });
   if (!proxies)
@@ -60,20 +69,85 @@ string runtimeYaml(const string &raw, const Options &o, const string &secret) {
   auto put = [&](int id, string name, string value) {
     yaml_document_append_mapping_pair(&doc, id, scalar(name), scalar(value));
   };
+  auto value = [&](int id, const string &key) {
+    auto m = node(id);
+    if (!m || m->type != YAML_MAPPING_NODE)
+      return 0;
+    auto pairs = m->data.mapping.pairs;
+    for (auto p = pairs.start; p != pairs.top; ++p) {
+      auto k = node(p->key);
+      if (k->type == YAML_SCALAR_NODE && key == (char *)k->data.scalar.value)
+        return p->value;
+    }
+    return 0;
+  };
+  auto mapping = [&](const string &name) {
+    int id = yaml_document_add_mapping(&doc, nullptr, YAML_BLOCK_MAPPING_STYLE);
+    yaml_document_append_mapping_pair(&doc, 1, scalar(name), id);
+    return id;
+  };
+  if (!value(1, "keep-alive-interval"))
+    put(1, "keep-alive-interval", "30");
+  int dns = value(1, "dns");
+  if (dns && node(dns)->type == YAML_MAPPING_NODE && !value(dns, "use-system-hosts"))
+    put(dns, "use-system-hosts", "true");
+  if (!value(1, "sniffer"))
+    put(mapping("sniffer"), "enable", "false");
+  put(mapping("experimental"), "QUICGoDisableECN", "true");
+  if (!relayGroup.empty()) {
+    if (o.port == 7892 || o.tun || o.lan || o.mode != "rule")
+      throw Error("本机转发需要规则模式、关闭 TUN 和局域网并避开 7892 端口");
+    auto text = [&](int id) {
+      auto n = id ? node(id) : nullptr;
+      return n && n->type == YAML_SCALAR_NODE
+                 ? string((char *)n->data.scalar.value)
+                 : string();
+    };
+    int members = 0;
+    for (int list : {proxyList, groupList}) {
+      if (!list || node(list)->type != YAML_SEQUENCE_NODE)
+        throw Error("订阅缺少节点或策略组");
+      auto items = node(list)->data.sequence.items;
+      for (auto i = items.start; i != items.top; ++i) {
+        auto name = text(value(*i, "name"));
+        if (name == relayName)
+          throw Error("订阅节点名称冲突");
+        if (list == groupList && name == relayGroup &&
+            text(value(*i, "type")) == "select")
+          members = value(*i, "proxies");
+      }
+    }
+    if (!members || node(members)->type != YAML_SEQUENCE_NODE)
+      throw Error("请先选择手动策略组");
+    int relay =
+        yaml_document_add_mapping(&doc, nullptr, YAML_BLOCK_MAPPING_STYLE);
+    put(relay, "name", relayName);
+    put(relay, "type", "http");
+    put(relay, "server", "127.0.0.1");
+    put(relay, "port", "7892");
+    yaml_document_append_sequence_item(&doc, proxyList, relay);
+    yaml_document_append_sequence_item(&doc, members, scalar(relayName));
+  }
   put(1, "mixed-port", to_string(o.port));
   put(1, "allow-lan", o.lan ? "true" : "false");
   put(1, "external-controller", "127.0.0.1:9090");
   put(1, "secret", secret);
   put(1, "mode", o.mode);
-  int tun = yaml_document_add_mapping(&doc, nullptr, YAML_BLOCK_MAPPING_STYLE);
-  yaml_document_append_mapping_pair(&doc, 1, scalar("tun"), tun);
+  for (const auto &[key, value] : networkOptions)
+    put(1, key, value);
+  int tun = mapping("tun");
   put(tun, "enable", o.tun ? "true" : "false");
   put(tun, "stack", "mixed");
   put(tun, "auto-route", "true");
   put(tun, "auto-detect-interface", "true");
-  int seq = yaml_document_add_sequence(&doc, nullptr, YAML_FLOW_SEQUENCE_STYLE);
-  yaml_document_append_sequence_item(&doc, seq, scalar("any:53"));
-  yaml_document_append_mapping_pair(&doc, tun, scalar("dns-hijack"), seq);
+  auto tunList = [&](const string &key, const string &item) {
+    int seq = yaml_document_add_sequence(&doc, nullptr, YAML_FLOW_SEQUENCE_STYLE);
+    yaml_document_append_sequence_item(&doc, seq, scalar(item));
+    yaml_document_append_mapping_pair(&doc, tun, scalar(key), seq);
+  };
+  tunList("dns-hijack", "any:53");
+  if (o.tun)
+    tunList("inet6-address", "fdfe:dcba:9876::1/126");
   string out;
   yaml_emitter_t emitter;
   yaml_emitter_initialize(&emitter);

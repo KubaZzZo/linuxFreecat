@@ -278,6 +278,46 @@ struct Window {
   Client client;
   ResumeDetector resume;
   W atLogin, autoConnect, diagnose, diagnosis;
+  W relayBox, relayButton, exitStatus;
+  future<Client::ExitChecks> exitTest;
+  unsigned long exitGeneration = 0;
+  string exitMode;
+  bool exitPending = false;
+  void checkConnection() {
+    if (!connected() || !client.pid) {
+      exitPending = false;
+      gtk_widget_hide(exitStatus);
+      return;
+    }
+    gtk_widget_show(exitStatus);
+    caption(exitStatus, "正在验证混合端口出站…");
+    tone(exitStatus, "");
+    exitPending = true;
+  }
+  void finishConnectionCheck() {
+    if (exitTest.valid() && exitTest.wait_for(0ms) == future_status::ready) {
+      auto result = exitTest.get();
+      if (!exitPending && connected() && client.pid &&
+          exitGeneration == client.generation &&
+          exitMode == client.options.mode) {
+        bool ok = Client::reachable(result);
+        string msg = "混合端口出站 · Google " + result.first +
+                     " · Cloudflare " + result.second;
+        caption(exitStatus, msg);
+        tone(exitStatus, ok ? "good" : "bad");
+        log(msg, ok ? "INFO" : "WARN");
+        if (!ok)
+          toast("两个出站测试均失败，请检查节点或运行网络诊断", "WARN");
+      }
+    }
+    if (exitPending && !exitTest.valid() && client.pid && connected()) {
+      exitPending = false;
+      exitGeneration = client.generation;
+      exitMode = client.options.mode;
+      exitTest =
+          async(launch::async, Client::checkNetwork, client.options.port);
+    }
+  }
   string diagnosticResult;
   W panel, win, mainBox, stack, top, title, status, spinner, login, email,
       password, gateway, logout, account, quota, usage, expiry, stamp,
@@ -720,7 +760,7 @@ struct Window {
     gtk_widget_set_visible(panel, auth);
     gtk_widget_set_visible(logout, auth);
     gtk_menu_item_set_label(GTK_MENU_ITEM(trayState),
-                            connected() ? "自由猫 · 已连接"
+                            connected() ? "自由猫 · 本地转发已开启"
                             : c.pid     ? "自由猫 · 内核运行中"
                                         : "自由猫 · 未连接");
     gtk_menu_item_set_label(GTK_MENU_ITEM(trayConnect), !auth ? "登录"
@@ -733,6 +773,11 @@ struct Window {
     gtk_button_set_label(GTK_BUTTON(quick),
                          connected() ? "断开连接" : "一键连接");
     mark(quick, "primary", !connected());
+    gtk_widget_set_sensitive(relayButton, c.pid != 0);
+    gtk_button_set_label(GTK_BUTTON(relayButton),
+                         c.relayGroup.empty() ? "临时启用" : "恢复订阅线路");
+    if (!connected())
+      checkConnection();
     if (traffic.owner != c.pid) {
       traffic.owner = c.pid;
       traffic.samples.clear();
@@ -873,6 +918,12 @@ struct Window {
         return;
       try {
         job.get();
+        if (connected() &&
+            (exitGeneration != client.generation ||
+             exitMode != client.options.mode ||
+             !gtk_widget_get_visible(exitStatus) || operation == "切换节点" ||
+             operation == "开启系统代理"))
+          checkConnection();
         if (onResult)
           onResult(serviceResult.get());
         if (!diagnosticResult.empty()) {
@@ -923,6 +974,7 @@ struct Window {
     }
     try {
       finishTest();
+      finishConnectionCheck();
       if (upstream.valid() && upstream.wait_for(0ms) == future_status::ready) {
         services = upstream.get();
         showServices(!client.jwt.empty());
@@ -1048,6 +1100,7 @@ struct Window {
     auto b = cell("TUN 模式");
     cap = style(label(b.second, ""), "small");
     tun = sw(b.first, [this] { toggleTun(); });
+    exitStatus = style(label(c, ""), "small");
     line(c);
     r = box(c, true);
     fixed(r, "代理模式");
@@ -1499,7 +1552,15 @@ struct Window {
     });
     diagnosis = style(label(c, ""), "small");
     gtk_widget_set_tooltip_text(
-        diagnose, "检查网关、订阅和内核，并通过混合端口访问 gstatic.com");
+        diagnose,
+        "检查网关、订阅和内核，并通过混合端口访问 Google 与 Cloudflare");
+    relayBox = row(c, "WSL 临时转发",
+                   "仅信任本机 Windows 自由猫 7892 时启用，刷新订阅后失效");
+    relayButton = button(relayBox, "临时启用", [this] {
+      auto g = selected(group);
+      work(client.relayGroup.empty() ? "启用 Windows 转发" : "恢复订阅线路",
+           [this, g] { client.toggleRelay(g); });
+    });
     buildSupport(section("服务与支持"));
     c = section("组件更新");
     updates = row(c, "内核与 Geo 库", "更新后重新启动内核生效");
@@ -1703,6 +1764,10 @@ struct Window {
     gtk_widget_show_all(mainBox);
     gtk_widget_hide(banner);
     gtk_widget_hide(diagnosis);
+    gtk_widget_set_visible(
+        relayBox,
+        fold(readFile("/proc/sys/kernel/osrelease")).find("microsoft") !=
+            string::npos);
     resume.poll();
     upstream = client.monitor();
     render();
