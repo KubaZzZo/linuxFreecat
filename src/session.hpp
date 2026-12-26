@@ -40,3 +40,36 @@ struct ResumeDetector {
                   b.tv_sec * 1000LL + b.tv_nsec / 1000000);
   }
 };
+
+// All deadlines are monotonic seconds. Only the GTK thread owns these timers.
+struct RouteWatch {
+  string node;
+  unsigned long generation = 0;
+  long long next = 0;
+  bool confirming = false;
+  void track(const string &current, unsigned long version, long long now) {
+    if (current == node && version == generation) return;
+    node = current;
+    generation = version;
+    next = now + 60;
+    confirming = false;
+  }
+  bool result(bool healthy, long long now) {
+    bool failover = !healthy && confirming;
+    confirming = !healthy && !failover;
+    next = now + (confirming ? 10 : 60);
+    return failover;
+  }
+};
+
+struct Reconnect {
+  bool tun = false, desktop = false;
+  long long next = 0;
+  unsigned attempts = 0;
+  bool pending() const { return tun || desktop; }
+  void retry(long long now) {
+    constexpr int delays[] = {3, 10, 30, 60};
+    next = now + delays[min(attempts, 3u)];
+    if (attempts < 3) ++attempts;
+  }
+};

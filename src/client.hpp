@@ -3,6 +3,7 @@
 #include "services.hpp"
 #include "session.hpp"
 #include "updates.hpp"
+#include "endpoints.hpp"
 #include <arpa/inet.h>
 
 struct Group {
@@ -22,6 +23,13 @@ struct Client {
   double fraction = 0;
   time_t due = 0;
   Options options;
+  bool externalSnapshot = false;
+  map<string, string> matched;
+  bool automatic() const { return !externalSnapshot && bool(options.trojanHosts); }
+  static string endpointVersion() {
+    static const string id = sha(bundledEndpoints);
+    return id;
+  }
   bool preferTun = false;
   bool autoConnect = false;
   string relayGroup, preRelayNode;
@@ -42,6 +50,9 @@ struct Client {
   int interval = 0;
   void persist() {
     J j = settings.get();
+    if (!externalSnapshot)
+      json_object_object_add(j, "trusted_endpoint_version",
+          json_object_new_string(automatic() ? endpointVersion().c_str() : ""));
     json_object_object_add(j, "mode",
                            json_object_new_string(options.mode.c_str()));
     json_object_object_add(j, "port", json_object_new_int(options.port));
@@ -60,6 +71,12 @@ struct Client {
   }
   int lockfd = -1;
   Client() {
+    if (auto path = g_getenv("FREECAT_ENDPOINT_SNAPSHOT"); path && *path) {
+      if (!fs::is_regular_file(path) || fs::file_size(path) > (8 << 20))
+        throw Error("节点快照文件不可用或超过 8 MiB");
+      options.trojanHosts = snapshotHosts(readFile(path));
+      externalSnapshot = true;
+    }
     for (auto d : {cfg, data}) {
       fs::create_directories(d);
       chmod(d.c_str(), 0700);
@@ -68,6 +85,7 @@ struct Client {
                   0600);
     if (lockfd < 0 || flock(lockfd, LOCK_EX | LOCK_NB))
       throw Error("自由猫已在运行或目录不可写");
+    recoverPair();
     unsigned char bytes[32];
     if (getrandom(bytes, 32, 0) != 32)
       throw Error("无法初始化随机密钥");
@@ -115,6 +133,8 @@ struct Client {
     options.lan = num(j, "lan");
     preferTun = num(j, "prefer_tun");
     autoConnect = num(j, "auto_connect") == 1;
+    if (!externalSnapshot && val(j, "trusted_endpoint_version") == endpointVersion())
+      options.trojanHosts = snapshotHosts(bundledEndpoints);
     preferred = val(j, "last_gateway");
     interval = clamp<int64_t>(num(j, "component_update_days"), 0, 365);
     persist();
@@ -363,6 +383,53 @@ struct Client {
   struct InvalidProfile : Error {
     using Error::Error;
   };
+  // An interrupted pair of renames is rolled back on the next locked open.
+  void recoverPair() {
+    auto marker = data / "pending-update";
+    if (!fs::exists(marker)) return;
+    for (auto file : {raw, run}) {
+      auto backup = file.string() + ".previous";
+      if (fs::exists(backup)) save(file, readFile(backup));
+      else fs::remove(file);
+    }
+    fs::remove(marker);
+  }
+  void verifyLoaded(const Options &want, const Catalog &catalog) {
+    auto state = api("/configs");
+    auto j = state.get();
+    auto tun = field(j, "tun");
+    if (val(j, "mode") != want.mode || num(j, "mixed-port") != want.port ||
+        bool(num(j, "allow-lan")) != want.lan || !field(tun, "enable") ||
+        bool(num(tun, "enable")) != want.tun)
+      throw Error("内核模式、端口或网络设置不匹配");
+    list();
+    for (auto &name : catalog.groups)
+      if (!groups.count(name)) throw Error("未加载全部策略组");
+    for (auto &name : catalog.nodes)
+      if (!protocols.count(name) || groups.count(name))
+        throw Error("未加载全部节点");
+    auto providers = api("/providers/proxies");
+    auto loaded = field(providers.get(), "providers");
+    auto entries = field(field(loaded, "default"), "proxies");
+    set<string> actual;
+    if (json_object_is_type(entries, json_type_array)) {
+      for (size_t i = 0; i < json_object_array_length(entries); ++i) {
+        auto name = val(json_object_array_get_idx(entries, i), "name");
+        if (name != "DIRECT" && name != "REJECT" && !groups.count(name))
+          actual.insert(name);
+      }
+    }
+    if (actual != catalog.nodes || groups.size() != catalog.groups.size() + groups.count("GLOBAL"))
+      throw Error("内核节点或策略组数量不匹配");
+    if (!catalog.providers.empty()) {
+      for (auto &name : catalog.providers) {
+        auto item = field(loaded, name.c_str());
+        auto nodes = field(item, "proxies");
+        if (!json_object_is_type(nodes, json_type_array) || !json_object_array_length(nodes))
+          throw Error("节点提供者尚未加载");
+      }
+    }
+  }
   void apply(Options next, string source = "") {
     if (!relayGroup.empty() && (next.tun || next.lan || next.port == 7892))
       throw Error("请先关闭临时 Windows 转发");
@@ -370,8 +437,11 @@ struct Client {
     if (!update)
       source = readFile(raw);
     string yaml;
+    Catalog catalog;
     try {
-      yaml = runtimeYaml(source, next, secret);
+      yaml = runtimeYaml(source, next, secret, {}, &catalog);
+      if (!externalSnapshot && next.trojanHosts && !automatic() && catalog.matched.empty())
+        throw Error("没有匹配的 Trojan 节点，已保留原订阅入口");
     } catch (const Error &e) {
       throw InvalidProfile(e.what());
     }
@@ -390,33 +460,58 @@ struct Client {
       fs::remove(tmp);
       throw InvalidProfile("内核配置检查失败，未替换订阅");
     }
-    auto before = readFile(run);
-    fs::rename(tmp, run);
+    auto staged = data / "candidate.raw";
+    auto marker = data / "pending-update";
+    auto previous = options;
+    auto reload = [&](const string &payload) {
+      api("/configs?force=true", "PUT", object({{"payload", payload}}));
+    };
+    bool attempted = false;
     try {
-      if (pid) {
-        api("/configs?force=true", "PUT", object({{"path", run.string()}}));
-        if (next.tun || options.tun) {
-          try {
-            auto state = api("/configs");
-            auto tun = field(state.get(), "tun");
-            if (!field(tun, "enable") || bool(num(tun, "enable")) != next.tun)
-              throw Error("TUN 状态不符合预期，已停止内核");
-          } catch (...) {
-            stop();
-            throw;
-          }
-        }
+      if (update) save(staged, source);
+      for (auto file : {raw, run}) {
+        auto backup = file.string() + ".previous";
+        if (fs::exists(file)) save(backup, readFile(file));
+        else fs::remove(backup);
       }
+      if (pid) {
+        attempted = true;
+        reload(yaml);
+        verifyLoaded(next, catalog);
+        if (!externalSnapshot && next.trojanHosts && relayGroup.empty() &&
+            (!automatic() || (update && (desktop.active || next.tun)) ||
+             (next.tun && !previous.tun)))
+          pickRoute(next.mode, catalog.matched);
+      }
+      save(marker, "pending");
+      fs::rename(tmp, run);
+      if (update) fs::rename(staged, raw);
+      options = next;
+      persist();
+      fs::remove(marker);
     } catch (...) {
-      save(run, before);
+      options = previous;
+      error_code ec;
+      fs::remove(tmp, ec);
+      fs::remove(staged, ec);
+      try {
+        recoverPair();
+        if (attempted) {
+          Catalog old;
+          auto payload = runtimeYaml(readFile(raw), previous, secret, relayGroup, &old);
+          if (!relayGroup.empty()) old.nodes.insert(relayName);
+          reload(payload);
+          verifyLoaded(previous, old);
+        }
+      } catch (...) {
+        stop();
+        throw Error("恢复原配置失败，已停止内核");
+      }
       throw;
     }
-    if (update)
-      save(raw, source);
-    options = next;
+    matched = move(catalog.matched);
     relayGroup.clear();
     preRelayNode.clear();
-    persist();
     if (desktop.active)
       desktop.set(next.port);
   }
@@ -433,49 +528,55 @@ struct Client {
     hasPlan = true;
   }
   void refresh() {
-    due = time(nullptr) + 900;
-    auto get = [&] { return account("/api/v1/user/getSubscribe"); };
-    Json j;
     try {
-      j = get();
-    } catch (HttpError &e) {
-      if (e.status != 401 || password.empty())
+      auto get = [&] { return account("/api/v1/user/getSubscribe"); };
+      Json j;
+      try {
+        j = get();
+      } catch (HttpError &e) {
+        if (e.status != 401 || password.empty())
+          throw;
+        login(email, password);
+        j = get();
+      }
+      auto d = field(j.get(), "data");
+      string url = val(d, "subscribe_url");
+      if (url.empty())
+        throw Error("账号暂无可用订阅");
+      if (!trusted(url))
+        throw Error("订阅需要 HTTPS 域名");
+      Response r;
+      try {
+        r = send(url, "GET", "", "", ua);
+      } catch (const HttpError &e) {
+        if (e.status == 567 || e.status == 403)
+          throw Error("订阅地址拒绝访问（HTTP " + to_string(e.status) +
+                      "），请联系服务商确认订阅权限和地址");
+        if (e.status == 401)
+          throw Error("订阅地址授权失效，请刷新订阅或联系服务商");
         throw;
-      login(email, password);
-      j = get();
+      }
+      if (r.data.empty() || r.data.size() > r.limit)
+        throw InvalidProfile("订阅为空或超出大小限制");
+      // Keep this unchanged until the server has confirmed subscription
+      // metadata, the body passes validation and the core accepts a reload.
+      auto oldPreferred = preferred;
+      preferred = host;
+      try {
+        apply(options, r.data);
+      } catch (...) {
+        preferred = oldPreferred;
+        throw;
+      }
+      readPlan(d);
+      lastRefresh = time(nullptr);
+      due = lastRefresh + r.hours * 3600;
+    } catch (...) {
+      // A failed refresh must not postpone the next attempt (especially a
+      // startup fallback after a failed -t or reload).
+      due = lastRefresh + 900;
+      throw;
     }
-    auto d = field(j.get(), "data");
-    string url = val(d, "subscribe_url");
-    if (url.empty())
-      throw Error("账号暂无可用订阅");
-    readPlan(d);
-    preferred = host;
-    if (!trusted(url))
-      throw Error("订阅需要 HTTPS 域名");
-    Response r;
-    try {
-      r = send(url, "GET", "", "", ua);
-    } catch (const HttpError &e) {
-      if (e.status == 567 || e.status == 403)
-        throw Error("订阅地址拒绝访问（HTTP " + to_string(e.status) +
-                    "），请联系服务商确认订阅权限和地址");
-      if (e.status == 401)
-        throw Error("订阅地址授权失效，请刷新订阅或联系服务商");
-      throw Error(string("下载订阅失败 · ") + e.what());
-    } catch (const TransportError &e) {
-      throw Error(string("下载订阅失败 · ") + e.what());
-    }
-    auto pos = r.data.find_first_not_of(
-        " \t\r\n", r.data.rfind("\xef\xbb\xbf", 0) == 0 ? 3 : 0);
-    if (pos == string::npos)
-      throw Error("订阅为空");
-    if (r.data[pos] == '<')
-      throw Error("订阅返回了网页，请联系服务商确认订阅地址");
-    apply(options, r.data);
-    lastRefresh = time(nullptr);
-    due = time(nullptr) + r.hours * 3600;
-    if (pid)
-      list();
   }
   void list() {
     auto j = api("/proxies");
@@ -508,6 +609,107 @@ struct Client {
     api("/proxies/" + escape(group), "PUT", object({{"name", node}}));
     groups.at(group).current = node;
   }
+  void setAutomatic(bool enabled) {
+    if (externalSnapshot) throw Error("请取消外部快照后重启");
+    if (!relayGroup.empty()) throw Error("请先恢复订阅线路");
+    auto next = options;
+    next.trojanHosts = enabled ? snapshotHosts(bundledEndpoints) : nullptr;
+    if (pid) {
+      apply(next);
+    } else {
+      auto previous = options;
+      options = next;
+      try { persist(); }
+      catch (...) { options = previous; throw; }
+    }
+  }
+  using Measurements = map<string, int>;
+  using Probe = function<int(const string &, int)>;
+  // Probe at most one node per host in each wave before trying another port.
+  static string bestRoute(const Group &g, const map<string, string> &hosts,
+                          const Probe &probe, Measurements &results, bool force) {
+    map<string, vector<string>> buckets;
+    for (auto &name : g.names)
+      if (hosts.count(name)) buckets[hosts.at(name)].push_back(name);
+    if (buckets.empty()) throw Error("没有匹配的节点，请关闭自动选线并刷新订阅");
+    if (!force && hosts.count(g.current) &&
+        find(g.names.begin(), g.names.end(), g.current) != g.names.end()) {
+      results[g.current] = probe(g.current, 0);
+      if (results[g.current] > 0) return g.current;
+    }
+    for (int round = 0; round < 2 && !quitting; ++round) {
+      map<string, future<int>> jobs;
+      for (auto &[host, names] : buckets) {
+        auto it = find_if(names.begin(), names.end(), [&](const string &name) {
+          return !results.count(name);
+        });
+        if (it == names.end()) it = names.begin();
+        jobs.emplace(*it, async(launch::async, probe, *it, round));
+      }
+      string best;
+      for (auto &[name, job] : jobs) {
+        int delay = results[name] = job.get();
+        if (delay > 0 && (best.empty() || delay < results.at(best))) best = name;
+      }
+      if (!best.empty() && !quitting) return best;
+    }
+    throw Error("候选节点测速均未通过，请重试或关闭自动选线");
+  }
+  string routeGroup(const string &mode, const map<string, string> &hosts) const {
+    string target;
+    for (auto &[name, g] : groups) {
+      if (!g.selectable || (mode == "global") != (name == "GLOBAL")) continue;
+      if (none_of(g.names.begin(), g.names.end(), [&](auto &n){ return hosts.count(n); })) continue;
+      if (!target.empty()) throw Error("多个手动策略组匹配，请手动选择节点");
+      target = name;
+    }
+    if (target.empty()) throw Error("没有匹配的手动策略组，请关闭自动选线并刷新订阅");
+    return target;
+  }
+  static int routeDelay(const string &key, const string &name, int round) {
+      auto url = round ? "https://cp.cloudflare.com/generate_204"
+                       : "https://www.gstatic.com/generate_204";
+      try {
+        auto path = "/proxies/" + escape(name) +
+                    "/delay?timeout=4500&expected=204&url=" + escape(url);
+        auto j = parse(request(local + path, "GET", "", "Authorization: Bearer " + key).data);
+        auto delay = num(j.get(), "delay");
+        return delay > 0 && delay <= INT_MAX ? int(delay) : 0;
+      } catch (const HttpError &e) {
+        if (e.status != 503 && e.status != 504) throw;
+      } catch (const TransportError &e) {
+        if (e.code != CURLE_OPERATION_TIMEDOUT) throw;
+      }
+      return 0;
+  }
+  void pickRoute(const string &mode, const map<string, string> &hosts, bool force = false) {
+    if (mode == "direct" || !relayGroup.empty()) return;
+    auto target = routeGroup(mode, hosts);
+    auto probe = [this](const string &name, int round) {
+      return routeDelay(secret, name, round);
+    };
+    Measurements results;
+    auto best = bestRoute(groups.at(target), hosts, probe, results, force);
+    if (groups.at(target).current != best) select(target, best);
+    for (auto &[name, ms] : results) delays[name] = ms;
+  }
+  void autoPick(bool force = false) {
+    if (pid && automatic()) pickRoute(options.mode, matched, force);
+  }
+  bool watchEnabled() const {
+    return pid && !jwt.empty() && automatic() && relayGroup.empty() &&
+           options.mode != "direct" && (desktop.active || options.tun);
+  }
+  string watchedNode() const {
+    if (!watchEnabled()) return {};
+    try {
+      auto &group = groups.at(routeGroup(options.mode, matched));
+      return matched.count(group.current) ? group.current : string();
+    } catch (const Error &) {
+      // Ambiguous or unmatched subscription. Do not switch a manual selection.
+      return {};
+    }
+  }
   void changeMode(const string &mode) {
     if (!relayGroup.empty() && mode != "rule")
       throw Error("请先关闭临时 Windows 转发");
@@ -519,6 +721,8 @@ struct Client {
     auto patch = [&](const string &value) {
       api("/configs", "PATCH", object({{"mode", value}}));
     };
+    if (pid && automatic() && (desktop.active || options.tun))
+      pickRoute(mode, matched);
     if (pid)
       patch(mode);
     options.mode = mode;
@@ -533,7 +737,6 @@ struct Client {
       throw;
     }
   }
-  using Measurements = map<string, int>;
   static Measurements probeDelay(const string &group, const string &node,
                                  const vector<string> &members,
                                  const function<Json(string)> &get) {
@@ -637,6 +840,8 @@ struct Client {
     try {
       if (tun && !options.tun)
         setTun(true);
+      else
+        autoPick();
       if (desktopProxy)
         desktop.set(options.port);
     } catch (...) {
@@ -809,6 +1014,8 @@ struct Client {
       return;
     if (!prepared)
       apply(options);
+    Catalog catalog;
+    runtimeYaml(readFile(run), options, secret, {}, &catalog);
     for (int port : {9090, options.port}) {
       int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
       sockaddr_in addr{};
@@ -844,12 +1051,8 @@ struct Client {
       if (exited())
         break;
       try {
-        api("/version");
-        list();
-        // The controller may bind before Mihomo has installed its proxies.
-        if (groups.empty() ||
-            num(api("/configs").get(), "mixed-port") != options.port)
-          continue;
+        verifyLoaded(options, catalog);
+        matched = move(catalog.matched);
         return;
       } catch (Error &) {
       }
@@ -859,7 +1062,8 @@ struct Client {
   }
   void logout() {
     stop();
-    for (auto f : {raw, run, cfg / "auth.json"})
+    for (auto f : {raw, run, data / "raw_sub.yaml.previous", data / "runtime_config.yaml.previous",
+                   data / "candidate.raw", data / "candidate.yaml", cfg / "auth.json"})
       fs::remove(f);
     jwt.clear();
     password.clear();
@@ -869,5 +1073,7 @@ struct Client {
     hasPlan = false;
     lastRefresh = 0;
     planName.clear();
+    matched.clear();
+    if (automatic()) setAutomatic(false);
   }
 };

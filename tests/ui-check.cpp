@@ -33,6 +33,16 @@ int main(int argc, char **argv) {
   w.client.email = "demo@example.invalid";
   w.client.jwt = "demo";
   w.client.due = time(nullptr) + 3600;
+  w.client.setAutomatic(true);
+  w.reconnect = Reconnect{false, true};
+  w.reconnect.retry(Window::monotonicSeconds());
+  w.render();
+  assert(string(gtk_button_get_label(GTK_BUTTON(w.quick))) == "取消重连");
+  gtk_button_clicked(GTK_BUTTON(w.quick));
+  assert(!w.reconnect.pending() && !w.job.valid());
+  w.monitorRoute(Window::monotonicSeconds() + 120);
+  assert(!w.job.valid() && !w.routeTest.valid());
+  w.client.setAutomatic(false);
   w.client.readPlan(parse(R"({"transfer_enable":0})").get());
   w.render();
   assert(string(gtk_label_get_text(GTK_LABEL(w.usage))).find("总额度未知") !=
@@ -164,6 +174,19 @@ int main(int argc, char **argv) {
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(w.tunPreference), false);
   assert(!w.client.preferTun && !w.client.options.tun);
   snapshot("settings-check.png");
+  assert(!w.client.automatic() && !gtk_widget_is_sensitive(w.retryRoute));
+  g_idle_add(+[](gpointer) -> gboolean {
+    auto windows = gtk_window_list_toplevels();
+    for (auto p = windows; p; p = p->next)
+      if (GTK_IS_MESSAGE_DIALOG(p->data))
+        gtk_dialog_response(GTK_DIALOG(p->data), GTK_RESPONSE_CANCEL);
+    g_list_free(windows);
+    return G_SOURCE_REMOVE;
+  }, nullptr);
+  gtk_button_clicked(GTK_BUTTON(w.autoRoute));
+  assert(!w.client.automatic());
+  gtk_widget_grab_focus(w.autoRoute);
+  snapshot("auto-route-check.png");
   assert(!w.job.valid());
   w.services = Services::fromConfig(
       parse(

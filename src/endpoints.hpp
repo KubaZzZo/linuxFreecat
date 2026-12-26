@@ -1,0 +1,125 @@
+#pragma once
+// FreeCat 3.1.0 endpoint metadata only. Never include authentication fields.
+constexpr char bundledEndpoints[] = R"FC(proxies:
+  - {"name": "🇭🇰 GG香港1-1｜媒体AI", "type": "trojan", "server": "0yduanyden.tobigyang.cn", "port": 29833, "sni": "v1.kwaicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇭🇰 GG香港1-2｜媒体AI", "type": "trojan", "server": "aqaenca1.tobigyang.cn", "port": 29833, "sni": "v1.kwaicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇭🇰 GG香港1-3｜媒体AI", "type": "trojan", "server": "bqbencb2.tobigyang.cn", "port": 29833, "sni": "v1.kwaicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇭🇰 GG香港1-4｜媒体AI", "type": "trojan", "server": "cqcencc3.tobigyang.cn", "port": 29833, "sni": "v1.kwaicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇭🇰 GG香港1-5｜媒体AI｜优化", "type": "trojan", "server": "0yduan.tobigyang.cn", "port": 29833, "sni": "v1.kwaicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇭🇰 HY香港1-1｜媒体AI", "type": "trojan", "server": "0yduanyden.tobigyang.cn", "port": 47912, "sni": "v1.kwaicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇭🇰 HY香港1-2｜媒体AI", "type": "trojan", "server": "aqaenca1.tobigyang.cn", "port": 47912, "sni": "v1.kwaicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇭🇰 HY香港1-3｜媒体AI", "type": "trojan", "server": "bqbencb2.tobigyang.cn", "port": 47912, "sni": "v1.kwaicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇭🇰 HY香港1-4｜媒体AI", "type": "trojan", "server": "cqcencc3.tobigyang.cn", "port": 47912, "sni": "v1.kwaicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇭🇰 HY香港1-5｜媒体AI｜优化", "type": "trojan", "server": "0yduan.tobigyang.cn", "port": 47912, "sni": "v1.kwaicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇭🇰 AK香港1-1｜媒体AI", "type": "trojan", "server": "0yduanyden.tobigyang.cn", "port": 38899, "sni": "p-pc-weboff.byteimg.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇭🇰 AK香港1-2｜媒体AI", "type": "trojan", "server": "aqaenca1.tobigyang.cn", "port": 38899, "sni": "p-pc-weboff.byteimg.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇭🇰 AK香港1-3｜媒体AI", "type": "trojan", "server": "bqbencb2.tobigyang.cn", "port": 38899, "sni": "p-pc-weboff.byteimg.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇭🇰 AK香港1-4｜媒体AI", "type": "trojan", "server": "cqcencc3.tobigyang.cn", "port": 38899, "sni": "p-pc-weboff.byteimg.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇭🇰 AK香港1-5｜媒体AI｜优化", "type": "trojan", "server": "0yduan.tobigyang.cn", "port": 38899, "sni": "p-pc-weboff.byteimg.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇭🇰 HB香港1-1｜家宽", "type": "trojan", "server": "0yduanyden.tobigyang.cn", "port": 31149, "sni": "bvc.bilivideo.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇭🇰 HB香港1-2｜家宽", "type": "trojan", "server": "aqaenca1.tobigyang.cn", "port": 31149, "sni": "bvc.bilivideo.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇭🇰 HB香港1-3｜家宽", "type": "trojan", "server": "bqbencb2.tobigyang.cn", "port": 31149, "sni": "bvc.bilivideo.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇭🇰 HB香港1-4｜家宽", "type": "trojan", "server": "cqcencc3.tobigyang.cn", "port": 31149, "sni": "bvc.bilivideo.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇭🇰 HB香港1-5｜家宽｜优化", "type": "trojan", "server": "0yduan.tobigyang.cn", "port": 31149, "sni": "bvc.bilivideo.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇸🇬 GG新加坡1-1｜媒体AI", "type": "trojan", "server": "0yduanyden.tobigyang.cn", "port": 33622, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇸🇬 GG新加坡1-3｜媒体AI", "type": "trojan", "server": "bqbencb2.tobigyang.cn", "port": 33622, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇸🇬 GG新加坡1-5｜媒体AI｜电信专用", "type": "trojan", "server": "0yduan.tobigyang.cn", "port": 33622, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇸🇬 GG新加坡2-1｜媒体AI", "type": "trojan", "server": "0yduanyden.tobigyang.cn", "port": 33633, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇸🇬 GG新加坡2-3｜媒体AI", "type": "trojan", "server": "bqbencb2.tobigyang.cn", "port": 33633, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇸🇬 GG新加坡2-5｜媒体AI｜电信专用", "type": "trojan", "server": "0yduan.tobigyang.cn", "port": 33633, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇸🇬 LO新加坡2-1", "type": "trojan", "server": "0yduanyden.tobigyang.cn", "port": 43623, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇸🇬 LO新加坡2-3", "type": "trojan", "server": "bqbencb2.tobigyang.cn", "port": 43623, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇸🇬 LO新加坡2-5", "type": "trojan", "server": "0yduan.tobigyang.cn", "port": 43623, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇸🇬 UL新加坡1-1", "type": "trojan", "server": "0yduanyden.tobigyang.cn", "port": 49442, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇸🇬 UL新加坡1-3", "type": "trojan", "server": "bqbencb2.tobigyang.cn", "port": 49442, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇸🇬 UL新加坡1-5｜电信专用", "type": "trojan", "server": "0yduan.tobigyang.cn", "port": 49442, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇸🇬 HO新加坡1-1｜原生", "type": "trojan", "server": "0yduanyden.tobigyang.cn", "port": 49667, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇸🇬 HO新加坡1-3｜原生", "type": "trojan", "server": "bqbencb2.tobigyang.cn", "port": 49667, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇸🇬 HO新加坡1-5｜原生", "type": "trojan", "server": "0yduan.tobigyang.cn", "port": 49667, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇯🇵 GG日本1-1｜媒体AI", "type": "trojan", "server": "0yduanyden.tobigyang.cn", "port": 23489, "sni": "o.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇯🇵 GG日本1-3｜媒体AI", "type": "trojan", "server": "bqbencb2.tobigyang.cn", "port": 23489, "sni": "o.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇯🇵 GG日本1-5｜媒体AI｜电信优化", "type": "trojan", "server": "0yduan.tobigyang.cn", "port": 23489, "sni": "o.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇯🇵 GC日本1-1｜媒体AI", "type": "trojan", "server": "0yduanyden.tobigyang.cn", "port": 34589, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇯🇵 GC日本1-3｜媒体AI", "type": "trojan", "server": "bqbencb2.tobigyang.cn", "port": 34589, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇯🇵 GC日本1-5｜媒体AI｜电信优化", "type": "trojan", "server": "0yduan.tobigyang.cn", "port": 34589, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇯🇵 GC日本2-1｜媒体AI", "type": "trojan", "server": "0yduanyden.tobigyang.cn", "port": 34566, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇯🇵 GC日本2-3｜媒体AI", "type": "trojan", "server": "bqbencb2.tobigyang.cn", "port": 34566, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇯🇵 GC日本2-5｜媒体AI", "type": "trojan", "server": "0yduan.tobigyang.cn", "port": 34566, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇯🇵 XZ日本1-1", "type": "trojan", "server": "0yduanyden.tobigyang.cn", "port": 18209, "sni": "v6-dy.ixigua.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇯🇵 XZ日本1-3", "type": "trojan", "server": "bqbencb2.tobigyang.cn", "port": 18209, "sni": "v6-dy.ixigua.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇯🇵 XZ日本1-5", "type": "trojan", "server": "0yduan.tobigyang.cn", "port": 18209, "sni": "v6-dy.ixigua.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇯🇵 HO日本1-1｜原生", "type": "trojan", "server": "0yduanyden.tobigyang.cn", "port": 48229, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇯🇵 HO日本1-3｜原生", "type": "trojan", "server": "bqbencb2.tobigyang.cn", "port": 48229, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇯🇵 HO日本1-5｜原生", "type": "trojan", "server": "0yduan.tobigyang.cn", "port": 48229, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇺🇸 GG美国2-1 ｜媒体AI", "type": "trojan", "server": "0yduanyden.tobigyang.cn", "port": 43578, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇺🇸 GG美国2-3 ｜媒体AI", "type": "trojan", "server": "bqbencb2.tobigyang.cn", "port": 43578, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇺🇸 GG美国2-5 ｜媒体AI", "type": "trojan", "server": "0yduan.tobigyang.cn", "port": 43578, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇺🇸 GG美国1-1｜媒体AI", "type": "trojan", "server": "0yduanyden.tobigyang.cn", "port": 39966, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇺🇸 GG美国1-3｜媒体AI", "type": "trojan", "server": "bqbencb2.tobigyang.cn", "port": 39966, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇺🇸 GG美国1-5｜媒体AI｜电信专用", "type": "trojan", "server": "0yduan.tobigyang.cn", "port": 39966, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇺🇸 HO美国1-1｜原生", "type": "trojan", "server": "0yduanyden.tobigyang.cn", "port": 42575, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇺🇸 HO美国1-3｜原生", "type": "trojan", "server": "bqbencb2.tobigyang.cn", "port": 42575, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇺🇸 HO美国1-5｜原生", "type": "trojan", "server": "0yduan.tobigyang.cn", "port": 42575, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇺🇸 CO美国2-1", "type": "trojan", "server": "0yduanyden.tobigyang.cn", "port": 17227, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇺🇸 CO美国2-3", "type": "trojan", "server": "bqbencb2.tobigyang.cn", "port": 17227, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇺🇸 CO美国2-5｜电信专用", "type": "trojan", "server": "0yduan.tobigyang.cn", "port": 17227, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇺🇸 BV美国2-1｜媒体AI", "type": "trojan", "server": "0yduanyden.tobigyang.cn", "port": 20252, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇺🇸 BV美国2-3｜媒体AI", "type": "trojan", "server": "bqbencb2.tobigyang.cn", "port": 20252, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇺🇸 BV美国2-5｜媒体AI｜电信专用", "type": "trojan", "server": "0yduan.tobigyang.cn", "port": 20252, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇰🇷 BV韩国1-1 ｜x2", "type": "trojan", "server": "0yduanyden.tobigyang.cn", "port": 39323, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇰🇷 BV韩国1-6 ｜x2", "type": "trojan", "server": "0anemo1.tobigyang.cn", "port": 39323, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇰🇷 OC韩国1-1｜限速｜x2", "type": "trojan", "server": "0yduanyden.tobigyang.cn", "port": 30255, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇰🇷 OC韩国1-6｜限速｜x2", "type": "trojan", "server": "0anemo1.tobigyang.cn", "port": 30255, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇹🇼 AN台湾1-1｜动态家宽｜x2", "type": "trojan", "server": "0yduanyden.tobigyang.cn", "port": 30233, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇹🇼 AN台湾1-6｜动态家宽｜x2", "type": "trojan", "server": "0anemo1.tobigyang.cn", "port": 30233, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇹🇼 CH台湾1-1｜动态家宽｜x2", "type": "trojan", "server": "0yduanyden.tobigyang.cn", "port": 32955, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇹🇼 CH台湾1-6｜动态家宽｜x2", "type": "trojan", "server": "0anemo1.tobigyang.cn", "port": 32955, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇲🇴 MA澳门1-1｜限速｜x3", "type": "trojan", "server": "0yduanyden.tobigyang.cn", "port": 33976, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇲🇴 MA澳门1-6｜限速｜x3", "type": "trojan", "server": "0anemo1.tobigyang.cn", "port": 33976, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇮🇩 LN印度尼西亚1-1", "type": "trojan", "server": "0yduanyden.tobigyang.cn", "port": 33869, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇮🇩 LN印度尼西亚1-6", "type": "trojan", "server": "0anemo1.tobigyang.cn", "port": 33869, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇲🇾 PL马来西亚1-1｜家宽｜x3", "type": "trojan", "server": "0yduanyden.tobigyang.cn", "port": 32464, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇲🇾 PL马来西亚1-6｜家宽｜x3", "type": "trojan", "server": "0anemo1.tobigyang.cn", "port": 32464, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇹🇭 YG泰国1-1｜流媒体｜x2", "type": "trojan", "server": "0yduanyden.tobigyang.cn", "port": 27866, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇹🇭 YG泰国1-6｜流媒体｜x2", "type": "trojan", "server": "0anemo1.tobigyang.cn", "port": 27866, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇻🇳 LN越南1-1｜限速｜x5", "type": "trojan", "server": "0yduanyden.tobigyang.cn", "port": 38517, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇻🇳 LN越南1-6｜限速｜x5", "type": "trojan", "server": "0anemo1.tobigyang.cn", "port": 38517, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇵🇭 菲律宾1-1｜限速｜x5", "type": "trojan", "server": "0yduanyden.tobigyang.cn", "port": 47165, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇵🇭 菲律宾1-6｜限速｜x5", "type": "trojan", "server": "0anemo1.tobigyang.cn", "port": 47165, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇹🇷 UL土耳其1-1 ｜x3", "type": "trojan", "server": "0yduanyden.tobigyang.cn", "port": 31155, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇹🇷 UL土耳其1-6 ｜x3", "type": "trojan", "server": "0anemo1.tobigyang.cn", "port": 31155, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇷🇺 AE俄罗斯1-1", "type": "trojan", "server": "0yduanyden.tobigyang.cn", "port": 53352, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇷🇺 AE俄罗斯1-6", "type": "trojan", "server": "0anemo1.tobigyang.cn", "port": 53352, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇩🇪 JH德国1-1", "type": "trojan", "server": "0yduanyden.tobigyang.cn", "port": 30489, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇩🇪 JH德国1-6", "type": "trojan", "server": "0anemo1.tobigyang.cn", "port": 30489, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇫🇷 JH法国1-1", "type": "trojan", "server": "0yduanyden.tobigyang.cn", "port": 41526, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇫🇷 JH法国1-6", "type": "trojan", "server": "0anemo1.tobigyang.cn", "port": 41526, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇪🇸 JH西班牙1-1", "type": "trojan", "server": "0yduanyden.tobigyang.cn", "port": 42477, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇪🇸 JH西班牙1-6", "type": "trojan", "server": "0anemo1.tobigyang.cn", "port": 42477, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇬🇧 JH英国1-1", "type": "trojan", "server": "0yduanyden.tobigyang.cn", "port": 46677, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇬🇧 JH英国1-6", "type": "trojan", "server": "0anemo1.tobigyang.cn", "port": 46677, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇮🇳 LN印度1-1", "type": "trojan", "server": "0yduanyden.tobigyang.cn", "port": 38933, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇮🇳 LN印度1-6", "type": "trojan", "server": "0anemo1.tobigyang.cn", "port": 38933, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇨🇦 UL加拿大1-1", "type": "trojan", "server": "0yduanyden.tobigyang.cn", "port": 42200, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇨🇦 UL加拿大1-6", "type": "trojan", "server": "0anemo1.tobigyang.cn", "port": 42200, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇧🇷 UL巴西1-1", "type": "trojan", "server": "0yduanyden.tobigyang.cn", "port": 41388, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇧🇷 UL巴西1-6", "type": "trojan", "server": "0anemo1.tobigyang.cn", "port": 41388, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇦🇺 OC澳大利亚1-1", "type": "trojan", "server": "0yduanyden.tobigyang.cn", "port": 54019, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇦🇺 OC澳大利亚1-6", "type": "trojan", "server": "0anemo1.tobigyang.cn", "port": 54019, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇦🇪 OC迪拜1-1", "type": "trojan", "server": "0yduanyden.tobigyang.cn", "port": 54229, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇦🇪 OC迪拜1-6", "type": "trojan", "server": "0anemo1.tobigyang.cn", "port": 54229, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇦🇷 LN阿根廷1-1｜x2", "type": "trojan", "server": "0yduanyden.tobigyang.cn", "port": 53999, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇦🇷 LN阿根廷1-6｜x2", "type": "trojan", "server": "0anemo1.tobigyang.cn", "port": 53999, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇨🇭 UL瑞士1-1｜x2", "type": "trojan", "server": "0yduanyden.tobigyang.cn", "port": 54988, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇨🇭 UL瑞士1-6｜x2", "type": "trojan", "server": "0anemo1.tobigyang.cn", "port": 54988, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇳🇱 JH荷兰1-1", "type": "trojan", "server": "0yduanyden.tobigyang.cn", "port": 53765, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇳🇱 JH荷兰1-6", "type": "trojan", "server": "0anemo1.tobigyang.cn", "port": 53765, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇮🇹 BV意大利1-1｜x3", "type": "trojan", "server": "0yduanyden.tobigyang.cn", "port": 57259, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇮🇹 BV意大利1-6｜x3", "type": "trojan", "server": "0anemo1.tobigyang.cn", "port": 57259, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇺🇦 JU乌克兰1-1｜x3", "type": "trojan", "server": "0yduanyden.tobigyang.cn", "port": 57359, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇺🇦 JU乌克兰1-6｜x3", "type": "trojan", "server": "0anemo1.tobigyang.cn", "port": 57359, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇨🇱 OC智利1-1", "type": "trojan", "server": "0yduanyden.tobigyang.cn", "port": 38726, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇨🇱 OC智利1-6", "type": "trojan", "server": "0anemo1.tobigyang.cn", "port": 38726, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇸🇪 LN瑞典1-1", "type": "trojan", "server": "0yduanyden.tobigyang.cn", "port": 38771, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+  - {"name": "🇸🇪 LN瑞典1-6", "type": "trojan", "server": "0anemo1.tobigyang.cn", "port": 38771, "sni": "g.alicdn.com", "udp": true, "skip-cert-verify": true}
+)FC";

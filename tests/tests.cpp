@@ -44,7 +44,7 @@ void checkDesktopRollback() {
   else
     unsetenv("XDG_CURRENT_DESKTOP");
 }
-int main(int argc, char **) {
+int main(int argc, char **argv) {
   checkDesktopRollback();
   umask(0077);
   curl_global_init(CURL_GLOBAL_DEFAULT);
@@ -69,6 +69,30 @@ external-controller: 0.0.0.0:4444
   assert(!resume.sample(6000, 5000));
   assert(resume.sample(15000, 5100));
   assert(!resume.sample(15100, 5200));
+  {
+    RouteWatch health;
+    health.track("A", 3, 100);
+    assert(health.next == 160 && !health.confirming);
+    assert(!health.result(false, 160) && health.confirming && health.next == 170);
+    health.track("A", 3, 164);
+    assert(health.next == 170);
+    assert(!health.result(true, 170) && !health.confirming && health.next == 230);
+    assert(!health.result(false, 230));
+    assert(health.result(false, 240) && !health.confirming && health.next == 300);
+    assert(!health.result(false, 300));
+    health.track("B", 3, 301);
+    assert(!health.confirming && health.next == 361);
+    assert(!health.result(false, 361));
+    health.track("B", 4, 362);
+    assert(!health.confirming && health.next == 422);
+    Reconnect retry{true, false};
+    for (int interval : {3, 10, 30, 60, 60}) {
+      retry.retry(100);
+      assert(retry.pending() && retry.next == 100 + interval);
+    }
+    retry = {};
+    assert(!retry.pending());
+  }
   assert(Services::fromConfig(parse(R"({"Customer":"file:///tmp/x"})").get())
              .customer.empty());
   assert(
@@ -78,6 +102,33 @@ external-controller: 0.0.0.0:4444
   assert(sha("abc") ==
          "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
   int attempts = 0;
+  {
+    assert(snapshotHosts(bundledEndpoints)->size() == 121);
+    for (auto label : {"剩余", "到期", "网址", "提示"})
+      assert(string(bundledEndpoints).find(label) == string::npos);
+    assert(string(bundledEndpoints).find("password") == string::npos);
+    Group g{"a", {"DIRECT", "unmatched", "a", "b", "c", "d"}, true};
+    map<string, string> hosts{{"a","one"}, {"b","one"}, {"c","two"}, {"d","two"}};
+    Client::Measurements result;
+    auto healthy = [](const string &name, int) { return name == "a" ? 98 : 35; };
+    assert(Client::bestRoute(g, hosts, healthy, result, false) == "a");
+    assert(result.size() == 1);
+    result.clear();
+    assert(Client::bestRoute(g, hosts, healthy, result, true) == "c");
+    assert(result.size() == 2 && result.count("a") && result.count("c"));
+    result.clear();
+    auto fallback = [](const string &n, int wave) { return wave && n == "d" ? 64 : 0; };
+    assert(Client::bestRoute(g, hosts, fallback, result, false) == "d");
+    assert(result.size() == 4 && result.at("d") == 64);
+    for (auto candidates : {hosts, map<string, string>{}}) {
+      result.clear();
+      try {
+        Client::bestRoute(g, candidates, [](const string &, int) { return 0; }, result, false);
+        assert(false);
+      } catch (const Error &) {}
+      assert(g.current == "a" && !result.count("DIRECT") && !result.count("unmatched"));
+    }
+  }
   auto delays = Client::probeDelay("", "A/B", {}, [&](string path) {
     assert(path.find("A%2FB") != string::npos);
     if (++attempts == 1)
@@ -115,9 +166,9 @@ external-controller: 0.0.0.0:4444
   auto yaml = runtimeYaml(sample, o, "abc");
   assert(yaml.find(relayName) == string::npos);
   auto forwarded = runtimeYaml(sample, o, "abc", "Test");
-  assert(yaml.find("keep-alive-interval: 30") != string::npos);
-  assert(yaml.find("sniffer:\n  enable: false") != string::npos);
-  assert(yaml.find("QUICGoDisableECN: true") != string::npos);
+  assert(yaml.find("keep-alive-interval: 30") == string::npos);
+  assert(yaml.find("sniffer:\n  enable: false") == string::npos);
+  assert(yaml.find("QUICGoDisableECN: true") == string::npos);
   assert(yaml.find("inet6-address") == string::npos);
   auto tunOptions = o;
   tunOptions.tun = true;
@@ -133,10 +184,55 @@ proxies:
   - {name: Test, type: trojan, server: example.invalid, port: 443, password: dummy, sni: test.invalid, skip-cert-verify: true, udp: false}
 )";
   auto kept = runtimeYaml(profile, o, "abc");
+  {
+    auto mapped = o;
+    string snapshot = "proxy-providers: null\nproxies:\n"
+      "  - {name: Test, type: trojan, server: alternate.invalid, port: 443, "
+      "password: redacted, sni: test.invalid, skip-cert-verify: true, udp: false}\n";
+    mapped.trojanHosts = snapshotHosts(snapshot);
+    auto result = runtimeYaml(profile, mapped, "abc");
+    assert(result.find("alternate.invalid") != string::npos &&
+           result.find("example.invalid") == string::npos &&
+           result.find("redacted") == string::npos &&
+           result.find("password: dummy") != string::npos);
+    assert(runtimeYaml(profile, o, "abc") == kept);
+    for (string field : {"name: Test", "port: 443", "sni: test.invalid",
+                         "skip-cert-verify: true", "udp: false", "type: trojan"}) {
+      auto changed = profile;
+      changed.replace(changed.find(field), field.size(),
+                      field.substr(0, field.find(':') + 2) +
+                      (field == "port: 443" ? "8443" : field == "udp: false" ? "true" :
+                       field == "skip-cert-verify: true" ? "false" : "different"));
+      assert(runtimeYaml(changed, mapped, "abc") == runtimeYaml(changed, o, "abc"));
+    }
+    try {
+      snapshotHosts(snapshot + snapshot.substr(snapshot.find("  -")));
+      assert(false);
+    } catch (const Error &) {}
+  }
   for (auto item : {"listen: 127.0.0.1:1053", "respect-rules: true",
-                    "use-system-hosts: true", "https://resolver.invalid/dns-query",
+                    "https://resolver.invalid/dns-query",
                     "sni: test.invalid", "skip-cert-verify: true", "udp: false"})
     assert(kept.find(item) != string::npos);
+  assert(kept.find("use-system-hosts") == string::npos);
+  const string special = "香港 🇭🇰: #1 / [A] & '猫'";
+  string unicode = "proxies: [{name: \"" + special +
+      "\", type: trojan, server: example.invalid, port: 443, password: '00123', udp: false}]\r\n";
+  Catalog parsed;
+  auto generated = runtimeYaml(subscriptionBody(" \r\n\xef\xbb\xbf" + unicode, 8192), o, "abc");
+  runtimeYaml(generated, o, "abc", {}, &parsed);
+  assert(parsed.nodes == set<string>{special});
+  assert(generated.find("'00123'") != string::npos);
+  runtimeYaml("proxy-providers: {P: {type: file, path: ./a.yaml}}\n"
+              "proxy-groups: [{name: Test, type: select, use: [P]}]", o, "abc");
+  for (string bad : {"proxies: []", "rules: []", "proxy-providers: []",
+                     "proxy-providers: {X: {type: http, url: []}}",
+                     "proxy-groups: {}", "---\nfoo: bar"}) {
+    try {
+      runtimeYaml(sample + bad, o, "abc");
+      assert(false);
+    } catch (const Error &) {}
+  }
   auto second = kept.find("https://second.invalid/dns-query");
   assert(second != string::npos && kept.find("https://first.invalid/dns-query") < second);
   auto custom = runtimeYaml("keep-alive-interval: 45\nsniffer: {enable: true}\n"
@@ -148,7 +244,7 @@ proxies:
   assert(custom.find("sniffer: {enable: true}") != string::npos);
   for (const string key : {"tcp-concurrent", "unified-delay"}) {
     for (const auto *config : {&yaml, &forwarded})
-      assert(config->find(key + ": true") != string::npos);
+      assert(config->find(key + ": true") == string::npos);
     auto disabled = runtimeYaml(key + ": false\n" + sample, o, "abc");
     assert(disabled.find(key + ": false") != string::npos);
     assert(disabled.find(key + ": true") == string::npos);
@@ -190,6 +286,21 @@ proxies:
     fs::create_directories(data);
     if (fs::exists(data / "settings.json") || fs::exists(data / "auth.json"))
       return 2;
+    if (argc == 3 && string(argv[1]) == "--local-route") {
+      Client c;
+      Options localOptions;
+      localOptions.port = stoi(argv[2]);
+      c.apply(localOptions, readFile(dir / "fixture.yaml"));
+      c.start(true);
+      c.select("Route", "本地 🐈 #1");
+      c.list();
+      assert(c.groups.at("Route").current == "本地 🐈 #1");
+      cout << "READY" << endl;
+      string line;
+      getline(cin, line);
+      c.stop();
+      return line == "done" ? 0 : 1;
+    }
     save(
         data / "settings.json",
         R"({"custom_hosts":["https://test.example"],"subscribe_user_agent":"FreeCatTest","component_update_days":4,"unknown":42})");
@@ -274,6 +385,12 @@ proxies:
     c.select("Test", "DIRECT");
     c.list();
     assert(c.groups.at("Test").current == "DIRECT");
+    try {
+      c.setAutomatic(true);
+      assert(false);
+    } catch (const Error &) {}
+    assert(!c.automatic() && c.pid && readFile(c.raw) == sample);
+    assert(c.groups.at("Test").current == "DIRECT");
     auto original = readFile(c.run);
     auto goodExit = [](int) -> Client::ExitChecks { return {"通过", "通过"}; };
     auto brokenExit = [](int port) -> Client::ExitChecks {
@@ -293,6 +410,19 @@ proxies:
     c.toggleRelay("Test", goodExit);
     assert(!c.protocols.count(relayName) &&
            c.groups.at("Test").current == "DIRECT");
+    // Force a filesystem failure after successful PUT, before pair commit.
+    auto conflict = data / "pending-update.new";
+    fs::create_directory(conflict);
+    auto changed = o;
+    changed.mode = "global";
+    try {
+      c.apply(changed, sample + "# new version\n");
+      assert(false);
+    } catch (const Error &) {}
+    fs::remove(conflict);
+    assert(c.pid && val(c.api("/configs").get(), "mode") == o.mode);
+    assert(readFile(c.run) == original && readFile(c.raw) == sample);
+    assert(readFile(data / "runtime_config.yaml.previous") == original);
     auto before = chrono::steady_clock::now();
     c.changeMode("direct");
     assert(val(c.api("/configs").get(), "mode") == "direct");

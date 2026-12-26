@@ -263,6 +263,12 @@ struct Window {
   void connectAction() {
     if (job.valid() || quitting)
       return;
+    if (reconnect.pending()) {
+      reconnect = {};
+      render();
+      toast("已取消自动重连");
+      return;
+    }
     if (client.jwt.empty()) {
       gtk_window_present(GTK_WINDOW(win));
       switchPage(0);
@@ -277,8 +283,54 @@ struct Window {
   }
   Client client;
   ResumeDetector resume;
+  Reconnect reconnect;
+  RouteWatch watch;
+  future<int> routeTest;
+  bool staleRouteTest = false, recovering = false;
+  static long long monotonicSeconds() { return g_get_monotonic_time() / G_USEC_PER_SEC; }
+  void monitorRoute(long long now) {
+    if (reconnect.pending()) {
+      if (client.pid || client.jwt.empty() || !client.automatic() ||
+          client.options.mode == "direct" || !client.relayGroup.empty()) {
+        reconnect = {};
+        render();
+        return;
+      }
+      if (now >= reconnect.next) {
+        auto previous = reconnect;
+        recovering = true;
+        work("自动重连", [this, previous] {
+          client.connectProxy(previous.tun, previous.desktop);
+        });
+      }
+      return;
+    }
+    auto node = client.watchedNode();
+    if (node != watch.node || watch.generation != client.generation) {
+      watch.track(node, client.generation, now);
+      staleRouteTest = true;
+    }
+    if (routeTest.valid()) {
+      if (routeTest.wait_for(0ms) != future_status::ready) return;
+      int delay = 0;
+      try { delay = routeTest.get(); }
+      catch (const Error &) { /* Confirm a controller failure on the next probe. */ }
+      if (staleRouteTest || node.empty()) return;
+      client.delays[node] = delay;
+      if (watch.result(delay > 0, now)) {
+        recovering = true;
+        work("节点连续两次检测失败，重新选线", [this] { client.autoPick(true); });
+      } else if (!delay)
+        log("节点检测失败，10 秒后更换测速地址复查", "WARN");
+      return;
+    }
+    if (node.empty() || testing.valid() || now < watch.next) return;
+    staleRouteTest = false;
+    routeTest = async(launch::async, Client::routeDelay, client.secret, node,
+                      watch.confirming ? 1 : 0);
+  }
   W atLogin, autoConnect, diagnose, diagnosis;
-  W relayBox, relayButton, exitStatus;
+  W relayBox, relayButton, exitStatus, autoRoute, retryRoute;
   future<Client::ExitChecks> exitTest;
   unsigned long exitGeneration = 0;
   string exitMode;
@@ -755,25 +807,33 @@ struct Window {
     gtk_widget_hide(pager);
     auto &c = client;
     bool auth = !c.jwt.empty();
+    if (c.pid || !auth || !c.automatic() || c.options.mode == "direct")
+      reconnect = {};
     showServices(auth);
     gtk_widget_set_visible(login, !auth);
     gtk_widget_set_visible(panel, auth);
     gtk_widget_set_visible(logout, auth);
     gtk_menu_item_set_label(GTK_MENU_ITEM(trayState),
-                            connected() ? "自由猫 · 本地转发已开启"
+                            reconnect.pending() ? "自由猫 · 等待重连"
+                            : connected() ? "自由猫 · 本地转发已开启"
                             : c.pid     ? "自由猫 · 内核运行中"
                                         : "自由猫 · 未连接");
-    gtk_menu_item_set_label(GTK_MENU_ITEM(trayConnect), !auth ? "登录"
-                                                        : connected()
-                                                            ? "断开连接"
-                                                            : "一键连接");
+    auto action = reconnect.pending() ? "取消重连" : connected() ? "断开连接" : "一键连接";
+    gtk_menu_item_set_label(GTK_MENU_ITEM(trayConnect), !auth ? "登录" : action);
     gtk_widget_set_sensitive(trayConnect, true);
-    gtk_widget_set_visible(power, auth && !connected());
+    gtk_widget_set_visible(power, auth && !connected() && !reconnect.pending());
     gtk_widget_set_visible(quick, auth);
-    gtk_button_set_label(GTK_BUTTON(quick),
-                         connected() ? "断开连接" : "一键连接");
+    gtk_button_set_label(GTK_BUTTON(quick), action);
     mark(quick, "primary", !connected());
     gtk_widget_set_sensitive(relayButton, c.pid != 0);
+    gtk_button_set_label(GTK_BUTTON(autoRoute), c.externalSnapshot ? "外部快照" :
+                         c.automatic() ? "关闭自动选线" : "启用自动选线");
+    auto retry = c.automatic() && c.pid
+        ? "重新优选（匹配 " + to_string(c.matched.size()) + "）" : "重新优选";
+    gtk_button_set_label(GTK_BUTTON(retryRoute), retry.c_str());
+    gtk_widget_set_sensitive(autoRoute, !c.externalSnapshot && c.relayGroup.empty());
+    gtk_widget_set_sensitive(retryRoute, c.automatic() && c.pid &&
+                             c.options.mode != "direct" && c.relayGroup.empty());
     gtk_button_set_label(GTK_BUTTON(relayButton),
                          c.relayGroup.empty() ? "临时启用" : "恢复订阅线路");
     if (!connected())
@@ -922,7 +982,7 @@ struct Window {
             (exitGeneration != client.generation ||
              exitMode != client.options.mode ||
              !gtk_widget_get_visible(exitStatus) || operation == "切换节点" ||
-             operation == "开启系统代理"))
+             operation == "开启系统代理" || recovering))
           checkConnection();
         if (onResult)
           onResult(serviceResult.get());
@@ -941,10 +1001,13 @@ struct Window {
                          : "登录已过期，请退出账号后重新登录";
         else if (m == "请求失败 · HTTP 403")
           m = "服务器拒绝访问，请检查账号权限";
-        if (!gtk_widget_get_visible(win))
+        if (!recovering && !gtk_widget_get_visible(win))
           present();
         toast(m, "ERROR");
       }
+      if (recovering && reconnect.pending() && !client.pid)
+        reconnect.retry(monotonicSeconds());
+      recovering = false;
       onResult = {};
       serviceResult.reset();
       phase = 0;
@@ -993,17 +1056,26 @@ struct Window {
           update(false);
       }
       bool woke = resume.poll();
-      if (woke && client.pid && !client.jwt.empty()) {
+      auto now = monotonicSeconds();
+      bool restore = client.watchEnabled();
+      Reconnect previous{client.options.tun, client.desktop.active};
+      if (client.exited()) {
+        if (restore) {
+          reconnect = previous;
+          reconnect.retry(now);
+          toast("内核意外退出，3 秒后自动重连", "WARN");
+        } else
+          toast("内核意外退出", "ERROR");
+        render();
+      } else if (woke && client.pid && !client.jwt.empty()) {
         work("唤醒后检查网络",
              [this, t = client.options.tun, d = client.desktop.active] {
                client.resumeSession(t, d);
              });
         return;
       }
-      if (client.exited()) {
-        toast("内核意外退出", "ERROR");
-        render();
-      }
+      monitorRoute(now);
+      if (job.valid()) return;
       observeLatency();
       if (meter.valid() && meter.wait_for(0ms) == future_status::ready) {
         try {
@@ -1094,6 +1166,7 @@ struct Window {
     system = sw(a.first, [this] {
       if (!drawing && !job.valid())
         work(client.desktop.active ? "关闭系统代理" : "开启系统代理", [this] {
+          if (!client.desktop.active) client.autoPick();
           client.desktop.set(client.desktop.active ? 0 : client.options.port);
         });
     });
@@ -1554,6 +1627,31 @@ struct Window {
     gtk_widget_set_tooltip_text(
         diagnose,
         "检查网关、订阅和内核，并通过混合端口访问 Google 与 Cloudflare");
+    r = row(c, "自动选线", "连接后每分钟检测，连续两次失败自动换线");
+    retryRoute = button(r, "重新优选", [this] {
+      work("测速并选择节点", [this] { client.autoPick(true); });
+    });
+    autoRoute = button(r, "启用自动选线", [this] {
+      if (job.valid()) return;
+      bool enable = !client.automatic();
+      if (enable) {
+        auto dlg = gtk_message_dialog_new(GTK_WINDOW(win), GTK_DIALOG_MODAL,
+            GTK_MESSAGE_WARNING, GTK_BUTTONS_NONE, "信任内置的自由猫 3.1.0 入口清单？");
+        gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dlg), "%s",
+            "启用后，匹配的 Trojan 节点将使用清单中的域名，并向这些入口发送认证信息。"
+            "订阅可能关闭证书校验。请仅在信任入口来源时启用。\n\n"
+            "连接后每分钟检测节点。内核异常退出时自动重连，可在概览或托盘取消。"
+            "此选择会保存。关闭后恢复原订阅入口。");
+        gtk_dialog_add_buttons(GTK_DIALOG(dlg), "取消", GTK_RESPONSE_CANCEL,
+                               "信任并启用", GTK_RESPONSE_ACCEPT, nullptr);
+        gtk_dialog_set_default_response(GTK_DIALOG(dlg), GTK_RESPONSE_CANCEL);
+        int reply = gtk_dialog_run(GTK_DIALOG(dlg));
+        gtk_widget_destroy(dlg);
+        if (reply != GTK_RESPONSE_ACCEPT) return;
+      }
+      work(enable ? "启用自动选线" : "恢复订阅入口",
+           [this, enable] { client.setAutomatic(enable); });
+    });
     relayBox = row(c, "WSL 临时转发",
                    "仅信任本机 Windows 自由猫 7892 时启用，刷新订阅后失效");
     relayButton = button(relayBox, "临时启用", [this] {

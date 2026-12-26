@@ -15,6 +15,7 @@ settings.json
 /*.yaml
 /*.yml
 *.log
+*.curl
 *.mmdb
 *.metadb
 *.dat

@@ -3,7 +3,7 @@ set -eu
 cd "$(dirname "$0")/.."
 mkdir -p dist
 arch=$(dpkg --print-architecture)
-version=1.4.0
+version=1.6.0
 out="dist/freecat_${version}_${arch}.deb"
 stage=$(mktemp -d)
 chmod 755 "$stage"
@@ -21,11 +21,11 @@ Architecture: $arch
 Maintainer: FreeCat Linux <local@localhost>
 Section: net
 Priority: optional
-Depends: fonts-noto-cjk, libayatana-appindicator3-1, libcairo2, libc6 (>= 2.34), libstdc++6 (>= 13.1), libgcc-s1, libgtk-3-0t64 | libgtk-3-0, libglib2.0-0t64 | libglib2.0-0 (>= 2.66), libcurl4t64 | libcurl4 (>= 7.85), libyaml-0-2, libjson-c5, gzip, ca-certificates
+Depends: fonts-noto-cjk, libayatana-appindicator3-1, libcairo2, libc6 (>= 2.38), libstdc++6 (>= 13.2), libgcc-s1, libgtk-3-0t64 | libgtk-3-0, libglib2.0-0t64 | libglib2.0-0 (>= 2.66), libcurl4t64 | libcurl4 (>= 7.85), libyaml-0-2, libjson-c5, gzip, ca-certificates
 Recommends: libcap2-bin
 Description: Native GTK desktop client for FreeCat and Mihomo
 EOF
 dpkg-deb --root-owner-group -Zgzip --build "$stage" "$out"
 dpkg-deb --contents "$out"
 (cd dist && sha256sum "${out##*/}" > "${out##*/}.sha256")
-tar czf dist/FreeCat-native-source.tar.gz Makefile README.md .gitignore src/*.hpp src/freecat.cpp tests/*.cpp assets/freecat.desktop assets/freecat.svg scripts/package.sh docs/overview.png docs/dark.png
+tar czf "dist/FreeCat-native-source-${version}.tar.gz" Makefile README.md .gitignore src/*.hpp src/freecat.cpp tests/*.cpp tests/local-route.py assets/freecat.desktop assets/freecat.svg scripts/package.sh docs/overview.png docs/dark.png

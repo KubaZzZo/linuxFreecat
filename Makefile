@@ -12,10 +12,11 @@ endif
 
 CPPFLAGS += -Isrc
 .DEFAULT_GOAL := freecat
-.PHONY: freecat tests ui-check package
+.PHONY: freecat tests ui-check subscription package
 
 freecat: build/freecat
 tests: build/tests
+subscription: build/subscription
 ui-check: build/ui-check
 package: build/freecat
 	sh scripts/package.sh
@@ -28,5 +29,5 @@ build/freecat: src/freecat.cpp $(headers) | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< $(LDLIBS) -o $@
 
 build/ui-check: src/freecat.cpp
-build/tests build/ui-check: build/%: tests/%.cpp $(headers) | build
+build/tests build/ui-check build/subscription build/response-check: build/%: tests/%.cpp $(headers) | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< $(LDLIBS) -o $@

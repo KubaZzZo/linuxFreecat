@@ -1,171 +1,260 @@
 #pragma once
 #include "io.hpp"
+#include <array>
+
+// Name, port, SNI, UDP and certificate policy must all match.
+using TrojanHosts = map<array<string, 5>, string>;
 
 struct Options {
   int port = 7890;
   string mode = "rule";
   bool tun = false, lan = false;
+  shared_ptr<const TrojanHosts> trojanHosts;
 };
 const string relayName = "WSL · Windows FreeCat (7892)";
-string runtimeYaml(const string &raw, const Options &o, const string &secret,
-                   const string &relayGroup = {}) {
+struct Catalog {
+  set<string> nodes, groups, providers;
+  map<string, string> matched;
+};
+string runtimeYaml(const string &response, const Options &o, const string &secret,
+                   const string &relayGroup = {}, Catalog *expected = nullptr,
+                   TrojanHosts *snapshot = nullptr) {
   if (o.port < 1024 || o.port > 65535 || o.port == 9090)
     throw Error("混合端口无效");
   if (o.mode != "rule" && o.mode != "global" && o.mode != "direct")
     throw Error("模式无效");
-  yaml_parser_t p;
-  yaml_parser_initialize(&p);
-  yaml_parser_set_input_string(&p, (const unsigned char *)raw.data(),
-                               raw.size());
-  yaml_document_t doc;
-  bool valid = yaml_parser_load(&p, &doc);
-  yaml_parser_delete(&p);
-  if (!valid)
+  if (!relayGroup.empty() && (o.port == 7892 || o.tun || o.lan || o.mode != "rule"))
+    throw Error("本机转发需要规则模式、关闭 TUN 和局域网并避开 7892 端口");
+  auto raw = subscriptionBody(response, 8 << 20);
+  yaml_parser_t parser{};
+  yaml_parser_initialize(&parser);
+  yaml_parser_set_input_string(&parser, (const unsigned char *)raw.data(), raw.size());
+  yaml_document_t document{};
+  if (!yaml_parser_load(&parser, &document)) {
+    yaml_parser_delete(&parser);
     throw Error("订阅不是有效 YAML");
-  auto guard = unique_ptr<yaml_document_t, decltype(&yaml_document_delete)>(
-      &doc, yaml_document_delete);
-  auto node = [&](int i) { return yaml_document_get_node(&doc, i); };
+  }
+  yaml_document_t extra{};
+  bool single = yaml_parser_load(&parser, &extra) &&
+                !yaml_document_get_root_node(&extra);
+  yaml_document_delete(&extra);
+  yaml_parser_delete(&parser);
+  auto guard = unique_ptr<yaml_document_t, decltype(&yaml_document_delete)>(&document, yaml_document_delete);
+  auto node = [&](int id) { return yaml_document_get_node(&document, id); };
   auto root = node(1);
-  if (!root || root->type != YAML_MAPPING_NODE)
+  if (!single || !root || root->type != YAML_MAPPING_NODE)
     throw Error("订阅格式不正确");
-  set<string> allowed = {"proxies",        "proxy-groups",    "rules",
-                         "rule-providers", "proxy-providers", "dns",
-                         "hosts",          "sniffer",         "geodata-mode",
-                         "ipv6",           "sub-rules",       "keep-alive-interval"};
-  bool proxies = false;
-  map<string, string> networkOptions = {{"tcp-concurrent", "true"},
-                                        {"unified-delay", "true"}};
-  int proxyList = 0, groupList = 0;
-  auto &pairs = root->data.mapping.pairs;
-  pairs.top = remove_if(pairs.start, pairs.top, [&](yaml_node_pair_t pair) {
-    auto k = node(pair.key);
-    if (k->type != YAML_SCALAR_NODE)
-      return true;
-    string name = (char *)k->data.scalar.value;
-    auto v = node(pair.value);
-    if (auto it = networkOptions.find(name); it != networkOptions.end()) {
-      if (v->type == YAML_SCALAR_NODE) {
-        string value = (char *)v->data.scalar.value;
-        if (value == "true" || value == "false")
-          it->second = value;
-      }
-      return true;
-    }
-    if (name == "proxies")
-      proxyList = pair.value;
-    if (name == "proxy-groups")
-      groupList = pair.value;
-    if (name == "proxies")
-      proxies = v->type == YAML_SEQUENCE_NODE &&
-                v->data.sequence.items.top > v->data.sequence.items.start;
-    return !allowed.count(name);
-  });
-  if (!proxies)
-    throw Error("订阅没有可用节点，已保留旧配置");
-  auto scalar = [&](string s) {
-    return yaml_document_add_scalar(&doc, nullptr, (yaml_char_t *)s.data(),
-                                    s.size(), YAML_PLAIN_SCALAR_STYLE);
+  auto text = [](yaml_node_t *n) {
+    if (!n || n->type != YAML_SCALAR_NODE || !n->data.scalar.value)
+      return string();
+    return g_utf8_validate((const char *)n->data.scalar.value, n->data.scalar.length, nullptr)
+        ? string((const char *)n->data.scalar.value, n->data.scalar.length) : string();
   };
-  auto put = [&](int id, string name, string value) {
-    yaml_document_append_mapping_pair(&doc, id, scalar(name), scalar(value));
+  auto required = [&](yaml_node_t *n) {
+    auto v = text(n);
+    if (v.find_first_not_of(" \t\r\n") == string::npos ||
+        v.find('\0') != string::npos ||
+        (n->data.scalar.style == YAML_PLAIN_SCALAR_STYLE &&
+         (v == "null" || v == "Null" || v == "NULL" || v == "~" ||
+          v == "true" || v == "false" || v.find_first_not_of("0123456789") == string::npos)))
+      throw Error("订阅字段需要非空字符串");
+    return v;
   };
-  auto value = [&](int id, const string &key) {
-    auto m = node(id);
+  using Fields = map<string, yaml_node_t *>;
+  auto fields = [&](yaml_node_t *m) {
+    Fields result;
     if (!m || m->type != YAML_MAPPING_NODE)
-      return 0;
-    auto pairs = m->data.mapping.pairs;
-    for (auto p = pairs.start; p != pairs.top; ++p) {
-      auto k = node(p->key);
-      if (k->type == YAML_SCALAR_NODE && key == (char *)k->data.scalar.value)
-        return p->value;
-    }
-    return 0;
+      throw Error("订阅字段需要映射");
+    for (auto p = m->data.mapping.pairs.start; p != m->data.mapping.pairs.top; ++p)
+      if (!result.emplace(required(node(p->key)), node(p->value)).second)
+        throw Error("订阅包含重复键");
+    return result;
   };
-  auto mapping = [&](const string &name) {
-    int id = yaml_document_add_mapping(&doc, nullptr, YAML_BLOCK_MAPPING_STYLE);
-    yaml_document_append_mapping_pair(&doc, 1, scalar(name), id);
+  auto each = [&](yaml_node_t *seq, auto visit) {
+    if (!seq) return;
+    if (seq->type != YAML_SEQUENCE_NODE)
+      throw Error("订阅字段需要列表");
+    for (auto i = seq->data.sequence.items.start; i != seq->data.sequence.items.top; ++i)
+      visit(node(*i));
+  };
+  Catalog catalog;
+  auto top = fields(root);
+  if (auto providers = top["proxy-providers"]; providers && !snapshot) {
+    for (auto &[name, entry] : fields(providers)) {
+      auto f = fields(entry);
+      auto type = required(f["type"]);
+      if (type == "http") required(f["url"]);
+      else if (type == "file") required(f["path"]);
+      else if (type == "inline" && f["payload"]) {
+        each(f["payload"], [&](auto item) {
+          auto proxy = fields(item);
+          required(proxy["name"]);
+          required(proxy["type"]);
+        });
+        if (f["payload"]->data.sequence.items.start == f["payload"]->data.sequence.items.top)
+          throw Error("空节点提供者");
+      } else throw Error("节点提供者类型无效");
+      catalog.providers.insert(name);
+    }
+  }
+  vector<pair<yaml_node_pair_t *, string>> replacements;
+  each(top["proxies"], [&](auto entry) {
+    auto f = fields(entry);
+    if (!catalog.nodes.insert(required(f["name"])).second)
+      throw Error("节点名称重复");
+    auto type = required(f["type"]);
+    if (type != "direct" && type != "reject" && type != "dns" &&
+        type != "wireguard" && type != "ssh" && type != "relay") {
+      required(f["server"]);
+      auto port = text(f["port"]);
+      if (port.empty() || port.size() > 5 ||
+          port.find_first_not_of("0123456789") != string::npos ||
+          stoi(port) < 1 || stoi(port) > 65535)
+        throw Error("节点端口无效");
+      if (type == "trojan" && (snapshot || o.trojanHosts)) {
+        auto udp = text(f["udp"]), skip = text(f["skip-cert-verify"]);
+        if (text(f["sni"]).empty() || (udp != "true" && udp != "false") ||
+            (skip != "true" && skip != "false"))
+          return;
+        array<string, 5> key{required(f["name"]), port, required(f["sni"]), udp, skip};
+        if (snapshot) {
+          auto host = required(f["server"]);
+          if (host.size() > 253 || host.find('.') == string::npos ||
+              !all_of(host.begin(), host.end(), [](unsigned char c) {
+                return g_ascii_isalnum(c) || c == '-' || c == '.';
+              }) || g_hostname_is_ip_address(host.c_str()))
+            throw Error("快照中的节点域名无效");
+          snapshot->emplace(key, host);
+        } else {
+          auto match = o.trojanHosts->find(key);
+          if (match == o.trojanHosts->end()) return;
+          catalog.matched.emplace(key[0], match->second);
+          if (match->second != text(f["server"]))
+            for (auto p = entry->data.mapping.pairs.start; p != entry->data.mapping.pairs.top; ++p)
+              if (text(node(p->key)) == "server")
+                replacements.emplace_back(p, match->second);
+        }
+      }
+    }
+  });
+  if (snapshot) {
+    if (snapshot->empty()) throw Error("快照没有可匹配的 Trojan 节点");
+    return {};
+  }
+  if (catalog.nodes.empty() && catalog.providers.empty())
+    throw Error("订阅没有节点或提供者");
+  bool selected = false;
+  each(top["proxy-groups"], [&](auto entry) {
+    auto f = fields(entry);
+    auto name = required(f["name"]);
+    if (catalog.nodes.count(name) || !catalog.groups.insert(name).second)
+      throw Error("策略组名称重复");
+    auto type = required(f["type"]);
+    if (name == relayGroup && type == "select") selected = true;
+    each(f["proxies"], required);
+    each(f["use"], [&](auto item) {
+      if (!catalog.providers.count(required(item)))
+        throw Error("策略组引用未知提供者");
+    });
+  });
+  each(top["rules"], required);
+  for (auto key : {"sniffer", "dns", "rule-providers"})
+    if (top[key]) fields(top[key]);
+  if (top["dns"] && !o.lan) {
+    auto listen = fields(top["dns"])["listen"];
+    if (listen && !text(listen).empty() &&
+        text(listen).rfind("127.0.0.1:", 0) != 0 &&
+        text(listen).rfind("[::1]:", 0) != 0 &&
+        text(listen).rfind("localhost:", 0) != 0)
+      throw Error("DNS 监听地址必须为本机地址");
+  }
+  if (expected) *expected = catalog;
+  if (!relayGroup.empty() && !selected)
+    throw Error("请先选择手动策略组");
+  auto &n = node;
+  auto stringNode = [&](const string &v, yaml_scalar_style_t style = YAML_SINGLE_QUOTED_SCALAR_STYLE) {
+    return yaml_document_add_scalar(&document, (yaml_char_t *)YAML_STR_TAG, (yaml_char_t *)v.data(), v.size(), style);
+  };
+  auto keyNode = [&](const string &v) { return stringNode(v, YAML_PLAIN_SCALAR_STYLE); };
+  auto prop = [&](int id, const string &key, const string &val) {
+    yaml_document_append_mapping_pair(&document, id, keyNode(key), stringNode(val, key == "secret" ? YAML_SINGLE_QUOTED_SCALAR_STYLE : YAML_PLAIN_SCALAR_STYLE));
+  };
+  auto object = [&](const string &key) {
+    int id = yaml_document_add_mapping(&document, (yaml_char_t *)YAML_MAP_TAG, YAML_BLOCK_MAPPING_STYLE);
+    yaml_document_append_mapping_pair(&document, 1, keyNode(key), id);
     return id;
   };
-  if (!value(1, "keep-alive-interval"))
-    put(1, "keep-alive-interval", "30");
-  int dns = value(1, "dns");
-  if (dns && node(dns)->type == YAML_MAPPING_NODE && !value(dns, "use-system-hosts"))
-    put(dns, "use-system-hosts", "true");
-  if (!value(1, "sniffer"))
-    put(mapping("sniffer"), "enable", "false");
-  put(mapping("experimental"), "QUICGoDisableECN", "true");
-  if (!relayGroup.empty()) {
-    if (o.port == 7892 || o.tun || o.lan || o.mode != "rule")
-      throw Error("本机转发需要规则模式、关闭 TUN 和局域网并避开 7892 端口");
-    auto text = [&](int id) {
-      auto n = id ? node(id) : nullptr;
-      return n && n->type == YAML_SCALAR_NODE
-                 ? string((char *)n->data.scalar.value)
-                 : string();
-    };
-    int members = 0;
-    for (int list : {proxyList, groupList}) {
-      if (!list || node(list)->type != YAML_SEQUENCE_NODE)
-        throw Error("订阅缺少节点或策略组");
-      auto items = node(list)->data.sequence.items;
-      for (auto i = items.start; i != items.top; ++i) {
-        auto name = text(value(*i, "name"));
-        if (name == relayName)
-          throw Error("订阅节点名称冲突");
-        if (list == groupList && name == relayGroup &&
-            text(value(*i, "type")) == "select")
-          members = value(*i, "proxies");
-      }
-    }
-    if (!members || node(members)->type != YAML_SEQUENCE_NODE)
-      throw Error("请先选择手动策略组");
-    int relay =
-        yaml_document_add_mapping(&doc, nullptr, YAML_BLOCK_MAPPING_STYLE);
-    put(relay, "name", relayName);
-    put(relay, "type", "http");
-    put(relay, "server", "127.0.0.1");
-    put(relay, "port", "7892");
-    yaml_document_append_sequence_item(&doc, proxyList, relay);
-    yaml_document_append_sequence_item(&doc, members, scalar(relayName));
-  }
-  put(1, "mixed-port", to_string(o.port));
-  put(1, "allow-lan", o.lan ? "true" : "false");
-  put(1, "external-controller", "127.0.0.1:9090");
-  put(1, "secret", secret);
-  put(1, "mode", o.mode);
-  for (const auto &[key, value] : networkOptions)
-    put(1, key, value);
-  int tun = mapping("tun");
-  put(tun, "enable", o.tun ? "true" : "false");
-  put(tun, "stack", "mixed");
-  put(tun, "auto-route", "true");
-  put(tun, "auto-detect-interface", "true");
-  auto tunList = [&](const string &key, const string &item) {
-    int seq = yaml_document_add_sequence(&doc, nullptr, YAML_FLOW_SEQUENCE_STYLE);
-    yaml_document_append_sequence_item(&doc, seq, scalar(item));
-    yaml_document_append_mapping_pair(&doc, tun, scalar(key), seq);
+  auto value = [&](int id, const string &key) {
+    auto m = n(id);
+    if (!m || m->type != YAML_MAPPING_NODE) return 0;
+    for (auto p = m->data.mapping.pairs.start; p != m->data.mapping.pairs.top; ++p)
+      if (text(n(p->key)) == key) return p->value;
+    return 0;
   };
-  tunList("dns-hijack", "any:53");
-  if (o.tun)
-    tunList("inet6-address", "fdfe:dcba:9876::1/126");
+  // Drop client-owned listeners and controller endpoints only.
+  const set<string> managed = {
+    "port", "socks-port", "redir-port", "tproxy-port", "mixed-port",
+    "bind-address", "allow-lan", "listeners", "tunnels", "ss-config",
+    "vmess-config", "external-controller", "external-controller-tls",
+    "external-controller-unix", "external-controller-pipe", "secret",
+    "mode", "tun"
+  };
+  auto &pairs = root->data.mapping.pairs;
+  pairs.top = remove_if(pairs.start, pairs.top, [&](const auto &pair) {
+    return managed.count(text(node(pair.key)));
+  });
+  if (secret.empty()) throw Error("控制器密钥为空");
+  // Replace only the mapping value. A scalar alias may also be used by SNI.
+  for (auto &[pair, host] : replacements) {
+    int id = stringNode(host);
+    if (!id) throw Error("无法生成节点域名");
+    pair->value = id;
+  }
+  if (!o.lan) prop(1, "bind-address", "127.0.0.1");
+  prop(1, "mixed-port", to_string(o.port));
+  prop(1, "allow-lan", o.lan ? "true" : "false");
+  prop(1, "external-controller", "127.0.0.1:9090");
+  prop(1, "secret", secret);
+  prop(1, "mode", o.mode);
+  int tun = object("tun"); prop(tun, "enable", o.tun ? "true" : "false");
+  prop(tun, "stack", "mixed"); prop(tun, "auto-route", "true"); prop(tun, "auto-detect-interface", "true");
+  int seq = yaml_document_add_sequence(&document, (yaml_char_t *)YAML_SEQ_TAG, YAML_FLOW_SEQUENCE_STYLE);
+  yaml_document_append_mapping_pair(&document, tun, keyNode("dns-hijack"), seq);
+  yaml_document_append_sequence_item(&document, seq, stringNode("any:53"));
+  if (o.tun) {
+    int v6 = yaml_document_add_sequence(&document, (yaml_char_t *)YAML_SEQ_TAG, YAML_FLOW_SEQUENCE_STYLE);
+    yaml_document_append_mapping_pair(&document, tun, keyNode("inet6-address"), v6);
+    yaml_document_append_sequence_item(&document, v6, stringNode("fdfe:dcba:9876::1/126"));
+  }
+  if (!relayGroup.empty()) {
+    int p = value(1, "proxies"), g = value(1, "proxy-groups");
+    int selected = 0;
+    for (auto i = n(g)->data.sequence.items.start; i != n(g)->data.sequence.items.top; ++i) {
+      if (text(n(value(*i, "name")) ) == relayGroup && text(n(value(*i, "type"))) == "select")
+        selected = value(*i, "proxies");
+    }
+    if (!p || !selected) throw Error("请先选择手动策略组");
+    int relay = yaml_document_add_mapping(&document, (yaml_char_t *)YAML_MAP_TAG, YAML_BLOCK_MAPPING_STYLE);
+    prop(relay, "name", relayName); prop(relay, "type", "http"); prop(relay, "server", "127.0.0.1"); prop(relay, "port", "7892");
+    yaml_document_append_sequence_item(&document, p, relay);
+    yaml_document_append_sequence_item(&document, selected, stringNode(relayName));
+  }
   string out;
-  yaml_emitter_t emitter;
-  yaml_emitter_initialize(&emitter);
-  yaml_emitter_set_unicode(&emitter, 1);
-  yaml_emitter_set_output(
-      &emitter,
-      [](void *v, unsigned char *b, size_t n) {
-        static_cast<string *>(v)->append((char *)b, n);
-        return 1;
-      },
-      &out);
-  valid = yaml_emitter_dump(&emitter, guard.release()) &&
-          yaml_emitter_close(&emitter);
+  yaml_emitter_t emitter{};
+  yaml_emitter_initialize(&emitter); yaml_emitter_set_unicode(&emitter, 1);
+  yaml_emitter_set_output(&emitter, [](void *v, unsigned char *b, size_t n) { static_cast<string *>(v)->append((const char *)b, n); return 1; }, &out);
+  bool ok = yaml_emitter_dump(&emitter, guard.release()) && yaml_emitter_close(&emitter);
   yaml_emitter_delete(&emitter);
-  if (!valid)
-    throw Error("无法生成内核配置");
+  if (!ok) throw Error("无法生成内核配置");
   return out;
 }
+
+shared_ptr<const TrojanHosts> snapshotHosts(const string &source) {
+  auto hosts = make_shared<TrojanHosts>();
+  runtimeYaml(source, Options{}, {}, {}, nullptr, hosts.get());
+  return hosts;
+}
+
 struct Desktop {
   bool active = false;
   int currentPort = 0;

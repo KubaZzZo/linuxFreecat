@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <curl/curl.h>
 #include <filesystem>
 #include <fstream>
@@ -9,6 +10,7 @@
 #include <gtk/gtk.h>
 #include <iostream>
 #include <json-c/json.h>
+#include <limits>
 #include <map>
 #include <set>
 #include <sys/file.h>
@@ -114,24 +116,69 @@ struct Response {
   int hours = 24;
   bool stream = false;
   long status = 0;
+  size_t responseBytes = 0;
 };
+string subscriptionBody(const string &raw, size_t limit) {
+  if (raw.size() > limit)
+    throw Error("订阅响应超出大小限制");
+  // Inspect decoded bytes only. The caller stores the untouched response.
+  const string whitespace = " \t\r\n";
+  auto start = raw.find_first_not_of(whitespace);
+  if (start != string::npos && raw.compare(start, 3, "\xef\xbb\xbf") == 0)
+    start = raw.find_first_not_of(whitespace, start + 3);
+  if (start == string::npos) throw Error("订阅为空");
+  if (raw[start] == '<')
+    throw Error("订阅返回了网页，请联系服务商确认订阅地址");
+  // Keep common block indentation, but ignore stray transport padding.
+  auto line = raw.rfind('\n', start);
+  size_t base = line == string::npos ? 0 : line + 1;
+  if (base < start && raw.find_first_not_of(' ', base) == start) {
+    for (auto i = raw.find('\n', start); i != string::npos; i = raw.find('\n', i + 1)) {
+      auto next = raw.find_first_not_of(" \t", i + 1);
+      if (next != string::npos && raw[next] != '\n' && raw[next] != '\r' &&
+          next - i - 1 < start - base)
+        return raw.substr(start);
+    }
+    return raw.substr(base);
+  }
+  return raw.substr(start);
+}
 size_t receive(char *p, size_t a, size_t b, void *v) {
   auto &r = *static_cast<Response *>(v);
-  if (r.data.size() + a * b > r.limit)
+  if (a * b > r.limit - r.responseBytes)
     return 0;
   r.data.append(p, a * b);
+  r.responseBytes = r.data.size();
   if (r.stream && r.data.find('\n') != string::npos)
     return 0;
   return a * b;
 }
 size_t headers(char *p, size_t a, size_t b, void *v) {
-  string h(p, a * b);
-  if (!g_ascii_strncasecmp(h.c_str(), "profile-update-interval:", 24)) {
-    int x = atoi(h.c_str() + 24);
-    if (x > 0)
-      static_cast<Response *>(v)->hours = min(x, 168);
+  auto &r = *static_cast<Response *>(v);
+  static const string key = "profile-update-interval:";
+  const size_t n = a * b;
+  string h(p, n);
+  if (h.rfind("HTTP/", 0) == 0) {
+    r.hours = 24;
+    r.status = 0;
+    auto code = h.find(' ');
+    if (code != string::npos)
+      r.status = atol(h.c_str() + code + 1);
+    return n;
   }
-  return a * b;
+  if (h.size() >= key.size() &&
+      !g_ascii_strncasecmp(h.c_str(), key.c_str(), key.size())) {
+    auto start = h.find_first_not_of(" \t", key.size());
+    if (start != string::npos) {
+      auto text = h.substr(start);
+      char *end = nullptr;
+      auto value = strtol(text.c_str(), &end, 10);
+      if (end && end != text.c_str() && value > 0 &&
+          value <= numeric_limits<int>::max())
+        r.hours = min<int>(value, 168);
+    }
+  }
+  return n;
 }
 int progress(void *, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
   return quitting ? 1 : 0;
@@ -168,7 +215,6 @@ Response request(string url, string method = "GET", string body = "",
     l = curl_slist_append(l, "Content-Type: application/json");
   curl_easy_setopt(h, CURLOPT_HTTPHEADER, l);
   curl_easy_setopt(h, CURLOPT_URL, url.c_str());
-
   curl_easy_setopt(h, CURLOPT_USERAGENT, ua.c_str());
   if (proxy) {
     string address = "http://127.0.0.1:" + to_string(proxy);
@@ -184,13 +230,18 @@ Response request(string url, string method = "GET", string body = "",
   curl_easy_setopt(h, CURLOPT_HEADERDATA, &r);
   curl_easy_setopt(h, CURLOPT_NOPROGRESS, 0L);
   curl_easy_setopt(h, CURLOPT_XFERINFOFUNCTION, progress);
-  if (controller)
+  if (controller) {
     curl_easy_setopt(h, CURLOPT_PROXY, "");
+    curl_easy_setopt(h, CURLOPT_NOPROXY, "*");
+  }
   if (asset) {
     curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(h, CURLOPT_REDIR_PROTOCOLS_STR, "https");
     curl_easy_setopt(h, CURLOPT_MAXREDIRS, 5L);
   }
+  // Decode HTTP content coding once, without replacing the auth headers.
+  if (!asset)
+    curl_easy_setopt(h, CURLOPT_ACCEPT_ENCODING, "");
   if (!body.empty())
     curl_easy_setopt(h, CURLOPT_POSTFIELDS, body.c_str());
   curl_easy_setopt(h, CURLOPT_CUSTOMREQUEST, method.c_str());
@@ -207,7 +258,11 @@ Response request(string url, string method = "GET", string body = "",
   curl_slist_free_all(l);
   if (rc && !(r.stream && rc == CURLE_WRITE_ERROR &&
               r.data.find('\n') != string::npos))
-    throw TransportError(rc);
+    {
+      if (rc == CURLE_WRITE_ERROR)
+        throw Error("响应超出大小限制");
+      throw TransportError(rc);
+    }
   if (status < 200 || status >= 300)
     throw HttpError(status);
   r.status = status;
