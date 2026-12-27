@@ -4,7 +4,7 @@
 
 [![下载最新版](https://img.shields.io/github/v/release/KubaZzZo/linuxFreecat?style=for-the-badge&label=%E4%B8%8B%E8%BD%BD%E6%9C%80%E6%96%B0%E7%89%88&color=087F70)](https://github.com/KubaZzZo/linuxFreecat/releases/latest)
 
-**本地构建 v2.2.0**　新增并行网关探测、可信备用 YAML、入口复测缓存和订阅免重载。安装包与源码包由 `make package` 生成到 `dist/`。上方链接指向 GitHub 已发布版本。
+**本地构建 v1.4.0**　支持加密订阅，默认按延迟排序，首次连接并行优选。安装包与源码包由 `make package` 生成到 `dist/1.4.0/`。上方链接指向 GitHub 已发布版本。
 
 **Ubuntu 24.04 及以上 · amd64**　[安装与校验](#安装) · [快速上手](#快速上手) · [历史版本](https://github.com/KubaZzZo/linuxFreecat/releases) · [反馈问题](https://github.com/KubaZzZo/linuxFreecat/issues)
 
@@ -38,10 +38,10 @@
 
 当前预编译包面向 **Ubuntu 24.04 及以上的 amd64 桌面**。请先用 `dpkg --print-architecture` 确认架构。其他发行版或 ARM64 设备可参考[源码构建](#源码构建)。
 
-将 `freecat_2.2.0_amd64.deb` 和同名的 `.sha256` 校验文件放在同一目录，在该目录中校验并安装或升级。
+将 `freecat_1.4.0_amd64.deb` 和同名的 `.sha256` 校验文件放在同一目录，在该目录中校验并安装。若已安装 2.x，安装此构建属于降级。
 
 ```sh
-sha256sum -c freecat_2.2.0_amd64.deb.sha256 && sudo apt install ./freecat_2.2.0_amd64.deb
+sha256sum -c freecat_1.4.0_amd64.deb.sha256 && sudo apt install ./freecat_1.4.0_amd64.deb
 ```
 
 安装后从应用菜单打开 **自由猫 FreeCat**，或在终端以普通用户运行 `freecat`。首次使用需要联网获取网关、订阅、内核和规则库。
@@ -68,7 +68,7 @@ sha256sum -c freecat_2.2.0_amd64.deb.sha256 && sudo apt install ./freecat_2.2.0_
 - 登录后同步订阅并启动 Mihomo。优先使用 PATH 中的 mihomo，其次使用当前用户数据目录里的内核。缺少时自动从 GitHub 下载官方 v1.19.35，核验压缩包 SHA-256 后解压。首次下载还需要访问 MetaCubeX 的四个 Geo 资源。桌面包不包含内核或规则库。
 - 再次打开会恢复登录态并自动启动内核，有本地订阅时先加载节点再同步。系统代理和 TUN 仍需按需开启。概览页的模式、系统代理与 TUN 会立即应用。端口或局域网设置需在设置页点击「应用」。开启局域网会开放未认证代理，仅在可信网络使用。策略组支持测速，选择器组可以切换节点。
 - 默认混合端口 7890。Mihomo 的控制器仅监听 127.0.0.1:9090，使用随机密钥。关闭窗口会停止本程序启动的内核。断开或正常退出时，客户端会逐项恢复接管前的系统代理设置，保留运行期间手动修改的值。快照只保存在内存中，强制结束进程后请检查系统代理。GNOME 需要 gsettings，KDE 需要同版本的 kreadconfig 和 kwriteconfig（5 或 6）。
-- 使用 COS 公布的 HTTPS 域名及原始订阅地址，不跳过证书检查。遇到访问控制拒绝时请联系服务商。订阅下载使用配置的 `subscribe_user_agent`（默认 `FlClash`，仅用于订阅下载），按响应正文而非 `Content-Type` 判断是否为网页。保留有效的原始正文，去除 BOM 和正文首尾空白，不改写响应头。默认 24 小时刷新，可由订阅响应调整。密码只在当前进程中用于 401 重登一次，重启后登录失效请退出账号再登录。
+- 使用 COS 公布的 HTTPS 域名及原始订阅地址，不跳过证书检查。遇到访问控制拒绝时请联系服务商。订阅下载默认使用 `freecatencua/v`，按 Mirage 兼容格式解密后校验 YAML。已有设置优先，升级后可在设置的「订阅 UA」中切换，普通订阅可填 `FlClash`。拒绝访问或解密失败时不会自动切换 UA。默认 24 小时刷新，可由订阅响应调整。密码只在当前进程中用于 401 重登一次，重启后登录失效请退出账号再登录。
 - 沿用 XDG 路径 ~/.config/freecat-linux 和 ~/.local/share/freecat-linux。登录令牌和订阅包含敏感信息，请勿分享。退出账号会移除令牌及两份订阅 YAML。
 - TUN 默认关闭。需要 /dev/net/tun 和管理员授予内核 cap_net_admin 能力。只对已核验、限制可执行用户的受信任内核授权。若管理员将其安装在 /usr/local/bin/mihomo，可执行 sudo setcap cap_net_admin,cap_net_bind_service=+ep /usr/local/bin/mihomo。请勿用 root 启动图形界面。
 
@@ -126,14 +126,14 @@ JSON 摘要统计顶层 `proxies` 的协议分布、启用 UDP 和跳过证书�
 新配置默认启用。旧版已经保存关闭状态的用户升级后仍保持关闭，可在「设置 → 协议与网关」点击「启用自动选线」并确认信任。没有静态 Trojan 节点时保留订阅入口和手动选择。安装包内置自由猫 3.1.0 快照中的 121 条线路信息，不含账号、密码、订阅链接、流量或套餐到期提示。无需另装 Windows 客户端或复制快照文件。
 
 - 没有近期缓存或订阅发生变化时，优先测试订阅中的原始 Trojan 节点，包括不在内置清单中的新线路。原始候选两轮测速均失败时，只有名称、端口、SNI、UDP 和证书校验设置均匹配的 Trojan 节点才会尝试指定的可信 YAML 入口和内置备用域名。认证信息仍取自当前订阅，匹配的入口会收到认证信息。关闭证书校验时尤其需要确认入口可信。
-- 一键连接时先检查当前匹配节点，可用就保留。否则每轮并行测试最多 8 个入口，每个入口选一个候选。原始入口每次测速超时为 1.8 秒，备用入口为 4.5 秒。首个 HTTPS 204 测速成功后，客户端再等待约 180 毫秒，选择本轮已通过测速且质量评分最高的节点，同分时选择本次延迟较低的节点。若全部结果提前返回，会立即选择。停止等待的请求不会被标为失败，也不会覆盖已有延迟。首轮全部失败时换测速地址，并尽量换同入口的其他节点重试。「设置 → 协议与网关」的重新优选按钮标明原始、缓存、文件或内置入口，数字为候选数量，并非在线数量。
+- 首次连接尚无已保存选择时，将候选按订阅顺序分段，并行比较最多 8 个节点，选取等待窗口内延迟最低的可用节点。以后优先复测已保存的有效选择，故障临时切换保留原偏好，点击「重新优选」可替换偏好。常规选线时每轮并行测试最多 8 个入口，每个入口选一个候选。原始入口每次测速超时为 1.8 秒，备用入口为 4.5 秒。首个 HTTPS 204 测速成功后，客户端再等待约 180 毫秒，选择本轮已通过测速且质量评分最高的节点，同分时选择本次延迟较低的节点。若全部结果提前返回，会立即选择。停止等待的请求不会被标为失败，也不会覆盖已有延迟。首轮全部失败时换测速地址，并尽量换同入口的其他节点重试。「设置 → 协议与网关」的重新优选按钮标明原始、缓存、文件或内置入口，数字为候选数量，并非在线数量。
 - 在匹配的手动策略组或「协议与网关」点击「重新优选」可跳过保留当前节点的步骤。已连接时刷新有变更的订阅会重新匹配，候选不可用时回滚。规则模式使用唯一匹配的手动策略组，全局模式使用 GLOBAL。直连模式、临时 Windows 转发不参与选线。
 - 本轮未通过时保留原选择。再次连接、后台重试或点击「重新优选」会轮换同入口下的候选，避免反复只测前两个端口。连续失败时，每个候选都有机会用两个测速地址分别测试。规则与全局模式分别记录进度，重启内核保留进度，退出客户端或切换自动选线开关会重置。
 - 自动选线后会从 Mihomo 读回策略组，确认实际选中的是测速通过的节点。确认失败时一键连接不会继续开启系统代理。可点击「关闭自动选线」恢复订阅入口。客户端记住本次信任的清单，退出账号后保留开关状态。清单内容变化后需重新确认。
 
 ### 节点质量与延迟记录
 
-在节点页点击节点右侧的分数查看成功次数、平均延迟、波动和每次测速的时间与结果。选择「评分优先」按历史质量排列，最近一次测速失败的节点排在后面。列表排序不会切换节点。
+节点页默认按延迟从低到高排列，未测节点在后，两个目标均失败时显示「不可用」。流量、重置、到期、网址和提示条目不参与列表展示和自动优选，保留原始 YAML 以兼容策略组引用。在节点页点击节点右侧的分数查看成功次数、平均延迟、波动和每次测速的时间与结果。选择「评分优先」按历史质量排列，最近一次测速失败的节点排在后面。列表排序不会切换节点。
 
 - Linux 版按最近 7 天内最多 20 次测速计算 0–100 分。单点、整组、自动选线和后台检测都能产生记录。一次操作对每个节点记一个综合结果，另保留本次 Google 和 Cloudflare 各自的结果。旧版记录仅计入综合评分。重复读取内核缓存或提前取消的请求不计入。
 - 成功率占 50 分。延迟项为 `35 / (1 + L / 200)`，L 是最近一次成功延迟与成功样本平均延迟的均值。波动项为 `15 / (1 + J / 80)`，J 是相邻成功延迟之差的绝对值均值，只有一次成功时按 0 计算。单位均为毫秒，总分四舍五入。全失败为 0 分。样本较少时评分仅供参考。
@@ -187,7 +187,7 @@ FREECAT_ENDPOINT_SNAPSHOT=/path/to/config.redacted.yaml ./build/freecat
   "protocol_baseline": "3.1.0",
   "cos_config_url": "https://flmain-1326556767.cos.ap-guangzhou.myqcloud.com/ConFigOss.json",
   "custom_hosts": [],
-  "subscribe_user_agent": "FlClash",
+  "subscribe_user_agent": "freecatencua/v",
   "component_update_days": 0
 }
 ```
@@ -218,11 +218,11 @@ FREECAT_ENDPOINT_SNAPSHOT=/path/to/config.redacted.yaml ./build/freecat
 支持 Linux x86_64 和 aarch64。libmaxminddb 用于离线查询连接目的 IP 所属地区。GTK 提供桌面控件，libcurl 负责 HTTPS，libyaml 和 json-c 解析配置及接口响应。
 
 ```sh
-sudo apt install build-essential pkg-config libgtk-3-dev libayatana-appindicator3-dev libcairo2-dev fonts-noto-cjk libcurl4-openssl-dev libyaml-dev libjson-c-dev libmaxminddb-dev
+sudo apt install build-essential pkg-config libgtk-3-dev libayatana-appindicator3-dev libcairo2-dev fonts-noto-cjk libcurl4-openssl-dev libssl-dev libyaml-dev libjson-c-dev libmaxminddb-dev
 make freecat tests
 ./build/tests
 ./build/freecat
-# 可选，生成 Debian 安装包和源码包，输出到 dist/
+# 可选，生成 Debian 安装包和源码包，输出到 dist/1.4.0/
 make package
 ```
 

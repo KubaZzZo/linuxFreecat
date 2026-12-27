@@ -2,8 +2,53 @@
 #include "io.hpp"
 #include <mutex>
 #include <optional>
+#include <openssl/evp.h>
 
 namespace subscription {
+inline constexpr char encryptedAgent[] = "freecatencua/v";
+
+// Mirage's Ziyoumao wire format. Only used for the dedicated subscription UA.
+inline string strictBase64(const string &text) {
+  if (text.empty() || text.size() % 4 || text.size() > (8u << 20))
+    throw Error("加密订阅 Base64 长度无效");
+  string bytes(text.size() / 4 * 3, '\0');
+  int n = EVP_DecodeBlock(reinterpret_cast<unsigned char *>(bytes.data()),
+                          reinterpret_cast<const unsigned char *>(text.data()), text.size());
+  if (n < 3) throw Error("加密订阅 Base64 格式无效");
+  bytes.resize(n - (text.back() == '=') - (text[text.size()-2] == '='));
+  // Require canonical padding and reject embedded whitespace.
+  unique_ptr<gchar, decltype(&g_free)> encoded(
+      g_base64_encode(reinterpret_cast<const guchar *>(bytes.data()), bytes.size()), g_free);
+  if (text != encoded.get()) throw Error("加密订阅 Base64 编码无效");
+  return bytes;
+}
+
+inline string decodeEncrypted(const string &body, size_t limit) {
+  // Fixed protocol parameters, independent of account credentials.
+  static constexpr unsigned char key[] = "efbf326c0a946d3f";
+  static constexpr unsigned char iv[] = "ed287033263d145d";
+  static_assert(sizeof(key) == 17 && sizeof(iv) == 17);
+  if (body.size() > limit) throw Error("订阅响应超出大小限制");
+  auto first = body.find_first_not_of(" \t\r\n");
+  if (first == string::npos) throw Error("订阅为空");
+  auto cipher = strictBase64(body.substr(first, body.find_last_not_of(" \t\r\n") - first + 1));
+  if (cipher.empty() || cipher.size() % 16) throw Error("加密订阅长度无效");
+  unique_ptr<EVP_CIPHER_CTX, decltype(&EVP_CIPHER_CTX_free)> ctx(
+      EVP_CIPHER_CTX_new(), EVP_CIPHER_CTX_free);
+  string inner(cipher.size() + EVP_MAX_BLOCK_LENGTH, '\0');
+  auto out = reinterpret_cast<unsigned char *>(inner.data());
+  int n = 0, tail = 0;
+  if (!ctx || EVP_DecryptInit_ex(ctx.get(), EVP_aes_128_cbc(), nullptr, key, iv) != 1 ||
+      EVP_DecryptUpdate(ctx.get(), out, &n,
+                        reinterpret_cast<const unsigned char *>(cipher.data()), cipher.size()) != 1 ||
+      EVP_DecryptFinal_ex(ctx.get(), out + n, &tail) != 1)
+    throw Error("订阅解密失败，请检查订阅格式");
+  inner.resize(n + tail);
+  auto yaml = strictBase64(inner);
+  if (!g_utf8_validate(yaml.data(), yaml.size(), nullptr))
+    throw Error("解密后的订阅不是有效 UTF-8");
+  return yaml; // Profile performs the existing Mihomo YAML validation before activation.
+}
 // This file can only select a source already authorized by the client.
 // Never deserialize a hostname, subscription URL or credential from it.
 struct VerifiedRoute {
@@ -40,7 +85,10 @@ Response fetch(J data, const string &agent, const Send &send) {
   if (url.empty()) throw Error("账号暂无可用订阅");
   if (!trusted(url)) throw Error("订阅需要 HTTPS 域名");
   try {
-    return send(url, "GET", "", "", agent);
+    auto response = send(url, "GET", "", "", agent);
+    if (agent == encryptedAgent)
+      response.data = decodeEncrypted(response.data, response.limit);
+    return response;
   } catch (const HttpError &e) {
     if (e.status == 567 || e.status == 403)
       throw Error("订阅地址拒绝访问（HTTP " + to_string(e.status) +

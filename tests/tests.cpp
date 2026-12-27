@@ -161,6 +161,18 @@ external-controller: 0.0.0.0:4444
     map<string, string> hosts{{"a","one"}, {"b","one"}, {"c","two"}, {"d","two"}};
     Client::Measurements result;
     auto healthy = [](const string &name, int) { return name == "a" ? 98 : 35; };
+    for (auto name : {"剩余流量：20 GB", "距离下次重置剩余：1 天", "套餐到期：明天",
+                      "🏠 网址：【example.org】", "🪧 提示：请选择"})
+      assert(subscriptionNotice(name));
+    assert(!subscriptionNotice("香港-剩余流量优化"));
+    {
+      Group cold{"a", {"剩余流量：20 GB", "a", "b", "c"}, true};
+      map<string,string> shared{{"剩余流量：20 GB","gw"},{"a","gw"},{"b","gw"},{"c","gw"}};
+      auto speed = [](const string &name, int) { return name == "c" ? 20 : 90; };
+      assert(Client::bestRoute(cold, shared, speed, result, false, 0, nullptr, nullptr, true) == "c");
+      assert(result.size() == 3 && !result.count("剩余流量：20 GB"));
+      assert(Client::bestRoute(cold, shared, speed, result, false) == "a");
+    }
     {
       Group many;
       map<string,string> separate;
@@ -256,9 +268,10 @@ external-controller: 0.0.0.0:4444
     return parse(R"({"delay":89})");
   });
   assert(attempts == 2 && delays.at("A/B") == 89);
+  attempts = 0;
   auto timeout = Client::probeDelay(
-      "", "node", {}, [](string) -> Json { throw HttpError(504); });
-  assert(timeout.at("node") == 0);
+      "", "node", {}, [&](string) -> Json { ++attempts; throw HttpError(504); });
+  assert(attempts == 2 && timeout.at("node") == 0);
   auto partial = Client::probeDelay(
       "group", "", {"a", "b"}, [](string) { return parse(R"({"b":126})"); });
   attempts = 0;
@@ -510,6 +523,14 @@ proxies:
       cout << "READY" << endl;
       string line;
       getline(cin, line);
+      {
+        auto saved = c.selections;
+        map<string,string> eligible{{"first","gw1"},{"本地 🐈 #1","gw2"}};
+        c.selectRoute("rule", eligible, false, [](const string &n,int){return n=="first"?30:0;});
+        assert(c.groups.at("Route").current == "first" && c.selections == saved);
+        c.selectRoute("rule", eligible, false, [](const string &,int){return 25;});
+        assert(c.groups.at("Route").current == "本地 🐈 #1" && c.selections == saved);
+      }
       c.logout();
       assert(!fs::exists(c.historyPath) && c.quality.records.empty() && c.selections.empty());
       return line == "done" ? 0 : 1;

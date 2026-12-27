@@ -88,9 +88,9 @@ string quality(int n) {
                              : "good";
 }
 string delayText(int n) {
-  return n == -2  ? "不可达"
+  return n == -2  ? "不可用"
          : n < 0  ? "未测速"
-         : n == 0 ? "超时"
+         : n == 0 ? "不可用"
                   : to_string(n) + " ms";
 }
 string amount(double v) {
@@ -670,6 +670,7 @@ struct Window {
       return;
     auto members =
         n.empty() ? client.groups.at(groupName).names : vector<string>{};
+    members.erase(remove_if(members.begin(), members.end(), subscriptionNotice), members.end());
     testGeneration = client.generation;
     testNode = n;
     testGroup = groupName;
@@ -717,6 +718,7 @@ struct Window {
     string name = client.options.mode == "direct" ? "DIRECT"
                   : client.groups.count(g)        ? client.groups.at(g).current
                                                   : "";
+    if (subscriptionNotice(name)) name.clear();
     caption(current, !client.pid    ? "内核未启动"
                      : name.empty() ? "未选择节点"
                                     : name);
@@ -814,7 +816,8 @@ struct Window {
     vector<string> names;
     int counts[4]{};
     if (hasGroup) {
-      auto &active = it->second.current;
+      string active = it->second.current;
+      if (subscriptionNotice(active)) active.clear();
       caption(routeName, active.empty() ? "尚未选择" : active);
       gtk_widget_set_tooltip_text(routeName, active.c_str());
       int ms = latency(active);
@@ -832,6 +835,7 @@ struct Window {
           client.relayGroup.empty() && client.options.mode != "direct" && it->second.selectable));
       gtk_widget_set_sensitive(routeAction, !testing.valid());
       for (auto &n : it->second.names) {
+        if (subscriptionNotice(n)) continue;
         if (!query.empty() && fold(n).find(query) == string::npos) continue;
         int delay = latency(n);
         int category = delay > 0 ? 1 : delay == -1 ? 2 : 3;
@@ -867,7 +871,7 @@ struct Window {
       stable_sort(names.begin(), names.end(), [this](auto &a, auto &b) {
         auto rank = [this](const string &n) {
           int d = latency(n);
-          return d > 0 ? d : INT_MAX;
+          return d > 0 ? d : d == -1 ? INT_MAX - 1 : INT_MAX;
         };
         return rank(a) < rank(b);
       });
@@ -1484,7 +1488,7 @@ struct Window {
     gtk_entry_set_placeholder_text(GTK_ENTRY(search), "搜索节点");
     gtk_entry_set_width_chars(GTK_ENTRY(search), 12);
     sortBy = add(r, gtk_combo_box_text_new());
-    choices(sortBy, {"默认顺序", "延迟优先", "评分优先"}, "默认顺序");
+    choices(sortBy, {"默认顺序", "延迟优先", "评分优先"}, "延迟优先");
     batch = button(r, "整组测速", [this] { measure(""); });
     filters = box(p, true, 6);
     for (int i = 0; i < 4; ++i)

@@ -10,6 +10,7 @@ CPPFLAGS += $(shell pkg-config --cflags $(PKGS))
 LDLIBS += $(shell pkg-config --libs $(PKGS))
 endif
 
+LDLIBS += -lcrypto
 CPPFLAGS += -Isrc
 .DEFAULT_GOAL := freecat
 .PHONY: freecat tests ui-check subscription package

@@ -198,7 +198,7 @@ struct Client {
     cos = setting("cos_config_url",
                   "https://flmain-1326556767.cos.ap-guangzhou.myqcloud.com/"
                   "ConFigOss.json");
-    ua = setting("subscribe_user_agent", "FlClash");
+    ua = setting("subscribe_user_agent", subscription::encryptedAgent);
     baseline = setting("protocol_baseline", "3.1.0");
     if (!field(j, "custom_hosts"))
       json_object_object_add(j, "custom_hosts", json_object_new_array());
@@ -925,13 +925,14 @@ public:
       auto saved = selections.find(sha(name));
       if (!group.selectable || saved == selections.end()) continue;
       for (const auto &member : group.names) {
-        if (member == relayName || memberId(member) != saved->second) continue;
+        if (member == relayName || subscriptionNotice(member) || memberId(member) != saved->second) continue;
         if (group.current != member) select(name, member, true);
         break;
       }
     }
   }
-  void select(string group, string node, bool temporary = false, bool staging = false) {
+  void select(string group, string node, bool temporary = false, bool staging = false,
+              bool keepPreference = false) {
     auto &g = groups.at(group);
     if (!g.selectable || find(g.names.begin(), g.names.end(), node) == g.names.end())
       throw Error("所选节点已不在手动策略组中");
@@ -950,7 +951,7 @@ public:
     if (g.current != node) throw Error("内核未确认节点选择，请刷新后重试");
     if (temporary || node == relayName) return;
     auto key = sha(group), id = memberId(node);
-    if (selections[key] != id) {
+    if (!keepPreference && selections[key] != id) {
       selections[key] = id;
       if (!staging) {
         try { persist(); }
@@ -997,14 +998,22 @@ public:
   static string bestRoute(const Group &g, const map<string, string> &hosts,
                           const Probe &probe, Measurements &results, bool force,
                           size_t attempt = 0, const RouteHistory *history = nullptr,
-                          const SwitchGuard *guard = nullptr) {
+                          const SwitchGuard *guard = nullptr, bool firstConnect = false) {
     results.clear();
     results.targets = {};
     map<string, vector<string>> buckets;
+    vector<string> candidates;
     for (auto &name : g.names)
-      if (hosts.count(name)) buckets[hosts.at(name)].push_back(name);
+      if (hosts.count(name) && !subscriptionNotice(name)) candidates.push_back(name);
+    // A single gateway can serve many regions. Sample across the subscription
+    // on first connect instead of accepting the first responsive default.
+    for (size_t i = 0; i < candidates.size(); ++i) {
+      auto &name = candidates[i];
+      auto key = firstConnect ? to_string(i * 8 / candidates.size()) : hosts.at(name);
+      buckets[key].push_back(name);
+    }
     if (buckets.empty()) throw Error("没有匹配的节点，请关闭自动选线并刷新订阅");
-    if (!force && !quitting && hosts.count(g.current) &&
+    if (!firstConnect && !force && !quitting && hosts.count(g.current) && !subscriptionNotice(g.current) &&
         find(g.names.begin(), g.names.end(), g.current) != g.names.end()) {
       results[g.current] = probe(g.current, 0);
       results.targets[0][g.current] = results[g.current];
@@ -1106,17 +1115,34 @@ public:
     auto target = routeGroup(mode, hosts);
     auto &attempt = routeAttempts[mode == "global"];
     Measurements results;
+    bool keepPreference = false;
     string best;
     try {
       auto guard = force && !recovery ? nullptr : &switchGuards[target];
-      best = bestRoute(groups.at(target), hosts, probe, results, force, attempt, &quality, guard);
+      auto group = groups.at(target);
+      auto saved = selections.find(sha(target));
+      bool savedMember = false;
+      if (saved != selections.end()) {
+        for (const auto &name : group.names)
+          if (!subscriptionNotice(name) && memberId(name) == saved->second) {
+            savedMember = true;
+            if (hosts.count(name)) {
+              group.current = name;
+              keepPreference = !force || recovery;
+            }
+            break;
+          }
+      }
+      bool first = !force && !savedMember && !attempt;
+      best = bestRoute(group, hosts, probe, results, force, attempt, first ? nullptr : &quality,
+                       first ? nullptr : guard, first);
     } catch (...) {
       if (!results.empty() && !quitting) ++attempt;
       if (!quitting) recordDelays(results);
       throw;
     }
     recordDelays(results);
-    select(target, best, false, staging);
+    select(target, best, false, staging, keepPreference);
     if (!staging) rememberRoute(best);
     if (force) ++attempt;
     else attempt = 0;

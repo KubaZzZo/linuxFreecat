@@ -16,6 +16,14 @@ struct Options {
   Network net;
 };
 const string relayName = "WSL · Windows FreeCat (7892)";
+// Keep metadata entries in the original YAML so group references stay valid.
+inline bool subscriptionNotice(const string &name) {
+  for (auto prefix : {"剩余流量：", "剩余流量:", "距离下次重置剩余：",
+                      "距离下次重置剩余:", "套餐到期：", "套餐到期:",
+                      "🏠 网址：", "🪧 提示："})
+    if (name.rfind(prefix, 0) == 0) return true;
+  return false;
+}
 struct Catalog {
   set<string> nodes, groups, providers;
   map<string, string> endpoints;
@@ -199,7 +207,7 @@ string ProfileYaml::render(const Options &o, const string &secret, const string 
           port.find_first_not_of("0123456789") != string::npos ||
           stoi(port) < 1 || stoi(port) > 65535)
         throw Error("节点端口无效");
-      if (type == "trojan" && (snapshot || o.trojanHosts)) {
+      if (type == "trojan" && (snapshot || o.trojanHosts) && !subscriptionNotice(name)) {
         if (!snapshot && o.preferOriginal) {
           catalog.matched.emplace(name, text(f["server"]));
           return;

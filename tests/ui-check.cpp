@@ -177,6 +177,7 @@ int main(int argc, char **argv) {
   assert(!gtk_widget_get_visible(w.banner));
   assert(gtk_window_get_title(GTK_WINDOW(w.win)));
   for (auto &[k, g] : w.client.groups) {
+    g.names.push_back("剩余流量：20 GB");
     for (int i = 0; i < 12; i++) {
       string n = "测试节点 • 0" + to_string(i) + " / 较长的节点名称";
       g.names.push_back(n);
@@ -194,6 +195,8 @@ int main(int argc, char **argv) {
   w.render();
   gtk_button_clicked(GTK_BUTTON(w.chooseNode));
   assert(w.page == 1 && gtk_widget_get_visible(w.routeStrip));
+  assert(gtk_combo_box_get_active(GTK_COMBO_BOX(w.sortBy)) == 1);
+  assert(delayText(0) == "不可用" && delayText(-2) == "不可用");
   assert(string(gtk_label_get_text(GTK_LABEL(w.routeName))) ==
          w.client.groups.at(selected(w.group)).current);
   assert(w.columns == 2);
@@ -205,6 +208,9 @@ int main(int argc, char **argv) {
       usleep(10000);
     }
   };
+  gtk_entry_set_text(GTK_ENTRY(w.search), "剩余流量");
+  settle();
+  assert(gtk_widget_get_visible(w.empty));
   gtk_entry_set_text(GTK_ENTRY(w.search), "no-such-node");
   settle();
   assert(gtk_widget_get_visible(w.empty));
@@ -222,6 +228,7 @@ int main(int argc, char **argv) {
   assert(!w.nodeFilter && entry(w.search).empty());
   gtk_combo_box_set_active(GTK_COMBO_BOX(w.sortBy), 1);
   assert(!gtk_widget_get_visible(w.empty));
+  snapshot("latency-check.png");
   gtk_combo_box_set_active(GTK_COMBO_BOX(w.sortBy), 2);
   assert(gtk_combo_box_get_active(GTK_COMBO_BOX(w.sortBy)) == 2);
   auto firstTile = gtk_grid_get_child_at(GTK_GRID(w.grid), 0, 0);
