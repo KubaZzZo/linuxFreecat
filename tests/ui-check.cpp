@@ -29,7 +29,8 @@ int main(int argc, char **argv) {
     auto g = gtk_widget_get_window(w.win);
     auto image = gdk_pixbuf_get_from_window(g, 0, 0, gdk_window_get_width(g),
                                             gdk_window_get_height(g));
-    gdk_pixbuf_save(image, filename, "png", nullptr, nullptr);
+    assert(image && gdk_pixbuf_save(image, filename, "png", nullptr, nullptr));
+    cout << filename << " " << gdk_window_get_width(g) << "x" << gdk_window_get_height(g) << endl;
     g_object_unref(image);
   };
   while (w.job.valid()) {
@@ -37,6 +38,11 @@ int main(int argc, char **argv) {
   }
   cout << gtk_label_get_text(GTK_LABEL(w.status)) << endl;
   snapshot("login-check.png");
+  assert(maskEmail("123456789@example.invalid") == "123****89@example.invalid");
+  assert(maskEmail("a@example.invalid") == "****@example.invalid");
+  assert(ui::routeLabel("🐾🇭🇰 香港 01").text() == "HK · 香港 01");
+  assert(ui::routeLabel("🇯🇵 🐾").text() == "JP");
+  assert(ui::routeLabel("美国 02").region == "US");
   w.client.email = "demo@example.invalid";
   w.client.jwt = "demo";
   w.client.due = time(nullptr) + 3600;
@@ -198,6 +204,11 @@ int main(int argc, char **argv) {
   for (auto x : {w.chartDown, w.down})
     caption(x, "↓ " + Traffic::speed(sample.down));
   gtk_widget_queue_draw(w.chart);
+  auto reveal = GTK_BUTTON(gtk_widget_get_parent(w.account));
+  assert(string(gtk_label_get_text(GTK_LABEL(w.account))).find(w.client.email) == string::npos);
+  gtk_button_clicked(reveal);
+  assert(string(gtk_label_get_text(GTK_LABEL(w.account))).find(w.client.email) != string::npos);
+  gtk_button_clicked(reveal);
   snapshot("panel-check.png");
   assert(gtk_widget_get_allocated_width(w.win) == 900 &&
          gtk_widget_get_allocated_height(w.win) == 600);
@@ -325,6 +336,73 @@ int main(int argc, char **argv) {
   w.showNodes();
   settle();
   assert(gtk_widget_get_visible(w.pager) && gtk_widget_get_allocated_width(w.win) == 900);
+  auto sampleName = string("🐾🇭🇰 香港 01");
+  shown.names.push_back(sampleName);
+  w.client.protocols[sampleName] = "Trojan";
+  w.client.delays[sampleName] = 15;
+  gtk_combo_box_set_active(GTK_COMBO_BOX(w.sortBy), 1);
+  w.showNodes();
+  auto previousGroup = selected(w.group);
+  const string flagGroup = "🐾🇯🇵 日本 · 长策略组名称测试 · 节点选择";
+  w.client.groups[flagGroup] = shown;
+  w.render();
+  assert(gtk_combo_box_set_active_id(GTK_COMBO_BOX(w.group), flagGroup.c_str()));
+  assert(selected(w.group) == flagGroup);
+  auto checkBounds = [&](W widget, int width) {
+    int x, y;
+    assert(gtk_widget_get_mapped(widget));
+    assert(gtk_widget_translate_coordinates(widget, w.win, 0, 0, &x, &y));
+    assert(x >= 0 && x + gtk_widget_get_allocated_width(widget) <= width);
+  };
+  w.log("日志换行测试 " + string(140, 'a'), "WARN");
+  w.log("连接失败示例", "ERROR");
+  for (int width : {900, 680}) {
+    gtk_window_resize(GTK_WINDOW(w.win), width, 600);
+    for (int page : {0, 1, 4, 2, 3}) {
+      gtk_button_clicked(GTK_BUTTON(w.nav[page]));
+      if (page == 2) gtk_adjustment_set_value(scroll, 0);
+      if (page == 3) {
+        settle();
+        auto logsScroll = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(w.logScroll));
+        gtk_adjustment_set_value(logsScroll, gtk_adjustment_get_upper(logsScroll));
+      }
+      const char *names[] = {"overview", "nodes", "settings", "logs", "connections"};
+      snapshot((string(names[page]) + "-" + to_string(width) + ".png").c_str());
+      assert(gtk_widget_get_allocated_width(w.win) == width);
+      auto controls = gtk_container_get_children(GTK_CONTAINER(w.top));
+      checkBounds(GTK_WIDGET(g_list_last(controls)->data), width);
+      g_list_free(controls);
+      for (auto nav : w.nav) checkBounds(nav, width);
+      if (page == 0) {
+        checkBounds(w.refreshBtn, width);
+        checkBounds(w.portBtn, width);
+      } else if (page == 1) {
+        assert(w.columns == (width == 900 ? 2 : 1));
+        checkBounds(gtk_grid_get_child_at(GTK_GRID(w.grid), w.columns - 1, 0), width);
+        checkBounds(w.later, width);
+        checkBounds(w.batch, width);
+        checkBounds(w.nodeFilters[5], width);
+      } else if (page == 4) {
+        checkBounds(w.connectionNext, width);
+        checkBounds(w.connectionStats[3], width);
+      } else if (page == 3) {
+        assert(gtk_text_view_get_wrap_mode(GTK_TEXT_VIEW(w.logView)) == GTK_WRAP_WORD_CHAR);
+        checkBounds(w.logView, width);
+      } else if (page == 2) {
+        checkBounds(w.autoConnect, width);
+        gtk_adjustment_set_value(scroll, gtk_adjustment_get_upper(scroll));
+        snapshot(("account-" + to_string(width) + ".png").c_str());
+        checkBounds(w.logout, width);
+      }
+    }
+  }
+  assert(gtk_combo_box_set_active_id(GTK_COMBO_BOX(w.group), previousGroup.c_str()));
+  w.client.groups.erase(flagGroup);
+  w.render();
+  gtk_window_resize(GTK_WINDOW(w.win), 900, 600);
+  w.switchPage(1);
+  settle();
+  gtk_combo_box_set_active(GTK_COMBO_BOX(w.sortBy), 2);
   gtk_button_clicked(GTK_BUTTON(w.later));
   assert(w.offset == 30);
   gtk_button_clicked(GTK_BUTTON(w.nodeFilters[1]));
@@ -359,23 +437,30 @@ int main(int argc, char **argv) {
   gtk_combo_box_set_active(GTK_COMBO_BOX(w.theme), 2);
   w.switchPage(2);
   for (auto widget : {w.atLogin, w.autoConnect}) {
-    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(widget), true);
+    gtk_switch_set_active(GTK_SWITCH(widget), true);
     assert(widget == w.atLogin
                ? w.client.autostart.enabled()
                : num(parse(readFile(w.client.cfg / "settings.json")).get(),
                      "auto_connect") == 1);
-    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(widget), false);
+    gtk_switch_set_active(GTK_SWITCH(widget), false);
   }
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(w.tunPreference), true);
+  gtk_switch_set_active(GTK_SWITCH(w.tunPreference), true);
   assert(w.client.preferTun && !w.client.options.tun);
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(w.tunPreference), false);
+  gtk_switch_set_active(GTK_SWITCH(w.tunPreference), false);
   assert(!w.client.preferTun && !w.client.options.tun);
   assert(!w.client.closeOld);
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(w.closeOldToggle), true);
+  gtk_switch_set_active(GTK_SWITCH(w.closeOldToggle), true);
   assert(w.client.closeOld && num(parse(readFile(w.client.cfg / "settings.json")).get(),
                                   "close_old_connections"));
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(w.closeOldToggle), false);
+  gtk_switch_set_active(GTK_SWITCH(w.closeOldToggle), false);
   assert(!w.client.closeOld);
+  // A regular file in place of the config directory forces a save error.
+  auto originalConfig = w.client.cfg;
+  w.client.cfg = settings;
+  gtk_switch_set_active(GTK_SWITCH(w.closeOldToggle), true);
+  assert(!w.client.closeOld && !checked(w.closeOldToggle));
+  assert(!gtk_switch_get_state(GTK_SWITCH(w.closeOldToggle)));
+  w.client.cfg = originalConfig;
   snapshot("settings-check.png");
   auto advanced = gtk_widget_get_ancestor(w.advancedFields.at("nameserver"), GTK_TYPE_EXPANDER);
   assert(advanced && w.advancedFields.size() == Network::schema().size());
@@ -589,7 +674,7 @@ int main(int argc, char **argv) {
     cout << "Connection and tray disconnect passed" << endl;
   }
   // Simulate the desktop host attaching and disappearing on a headless display.
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(w.closeToTray), true);
+  gtk_switch_set_active(GTK_SWITCH(w.closeToTray), true);
   assert(w.client.closeToTray);
   gtk_window_close(GTK_WINDOW(w.win));
   settle();
@@ -601,7 +686,7 @@ int main(int argc, char **argv) {
   settle();
   assert(!quitting && !gtk_widget_get_visible(w.win));
   w.present();
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(w.closeToTray), false);
+  gtk_switch_set_active(GTK_SWITCH(w.closeToTray), false);
   gtk_button_clicked(GTK_BUTTON(w.trayButton));
   assert(!gtk_widget_get_visible(w.win));
   settle();

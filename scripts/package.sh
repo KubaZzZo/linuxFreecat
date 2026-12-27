@@ -2,13 +2,79 @@
 set -eu
 cd "$(dirname "$0")/.."
 arch=$(dpkg --print-architecture)
-version=2.4.0
+version=2.5.0
 dir="dist/$version"
 mkdir -p "$dir"
 out="$dir/freecat_${version}_${arch}.deb"
 stage=$(mktemp -d)
 chmod 755 "$stage"
 trap 'rm -rf -- "$stage"' EXIT
+component_cache=${FREECAT_COMPONENTS_DIR:-build/package-components}
+mkdir -p "$component_cache"
+command -v sha256sum >/dev/null 2>&1 || { echo 'sha256sum is required to verify runtime components' >&2; exit 1; }
+download() {
+  url=$1
+  dest=$2
+  if command -v aria2c >/dev/null 2>&1; then
+    aria2c --allow-overwrite=true --auto-file-renaming=false --continue=true --max-tries=3 \
+      --retry-wait=2 --connect-timeout=15 --timeout=180 --file-allocation=none \
+      --split=8 --max-connection-per-server=8 --min-split-size=1M \
+      --summary-interval=0 --console-log-level=warn \
+      --dir="$(dirname "$dest")" --out="$(basename "$dest")" "$url"
+  elif command -v curl >/dev/null 2>&1; then
+    curl --fail --location --retry 2 --connect-timeout 15 --max-time 180 --continue-at - "$url" --output "$dest"
+  else
+    echo 'aria2c or curl is required to bundle verified runtime components' >&2
+    return 1
+  fi
+}
+
+case "$arch" in
+  amd64) mihomo_arch=amd64-v1
+        mihomo_hash=9380a643f794c115f4ac25ee6a78267e88992290222dea2b3e3523ae5e622ccb ;;
+  arm64) mihomo_arch=arm64
+        mihomo_hash=c905e5b269be631c0b0335ea23e26693d168f01ffc6bedcd818f6e7fa86fcf94 ;;
+  *) echo "unsupported Debian architecture for bundled Mihomo: $arch" >&2; exit 1 ;;
+esac
+components="$stage/usr/share/freecat"
+mkdir -p "$stage/usr/lib/freecat" "$components"
+kernel_gz="$component_cache/mihomo-linux-${mihomo_arch}-v1.19.35.gz"
+kernel_url="https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-linux-${mihomo_arch}-v1.19.35.gz"
+download "$kernel_url" "$kernel_gz"
+if ! printf '%s  %s\n' "$mihomo_hash" "$kernel_gz" | sha256sum --check --status; then
+  rm -f "$kernel_gz" "$kernel_gz.aria2"
+  download "$kernel_url" "$kernel_gz"
+  printf '%s  %s\n' "$mihomo_hash" "$kernel_gz" | sha256sum --check --status || { echo 'bundled Mihomo archive checksum failed' >&2; exit 1; }
+fi
+gzip --decompress --stdout "$kernel_gz" > "$stage/usr/lib/freecat/mihomo"
+chmod 755 "$stage/usr/lib/freecat/mihomo"
+
+while IFS=' ' read -r asset local_name; do
+  checksum_file="$stage/$asset.sha256sum"
+  cached_asset="$component_cache/$asset"
+  base_url='https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest'
+  download "$base_url/$asset.sha256sum" "$checksum_file"
+  expected=$(awk 'NR == 1 {print $1}' "$checksum_file")
+  case "$expected" in
+    *[!0-9a-f]*|'') echo "invalid SHA-256 for bundled $asset" >&2; exit 1 ;;
+  esac
+  [ "${#expected}" -eq 64 ] || { echo "invalid SHA-256 for bundled $asset" >&2; exit 1; }
+  if [ -f "$cached_asset" ] && printf '%s  %s\n' "$expected" "$cached_asset" | sha256sum --check --status; then
+    :
+  else
+    rm -f "$cached_asset" "$cached_asset.aria2"
+    download "$base_url/$asset" "$cached_asset"
+    printf '%s  %s\n' "$expected" "$cached_asset" | sha256sum --check --status || { echo "bundled $asset checksum failed" >&2; exit 1; }
+  fi
+  install -Dm644 "$cached_asset" "$components/$local_name"
+  rm -f "$checksum_file"
+done <<'EOF'
+geoip.dat GeoIP.dat
+geoip.metadb geoip.metadb
+geosite.dat GeoSite.dat
+GeoLite2-ASN.mmdb ASN.mmdb
+EOF
+
 install -Dm755 build/freecat "$stage/usr/bin/freecat"
 strip "$stage/usr/bin/freecat"
 install -Dm644 assets/freecat.desktop "$stage/usr/share/applications/freecat.desktop"

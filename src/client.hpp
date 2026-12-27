@@ -502,28 +502,41 @@ struct Client {
 #else
 #error Unsupported architecture
 #endif
-        auto gz = request("https://github.com/MetaCubeX/mihomo/releases/"
-                          "download/v1.19.35/mihomo-linux-" +
-                              arch + "-v1.19.35.gz",
-                          "GET", "", "", true)
-                      .data;
-        auto digest = g_compute_checksum_for_data(
-            G_CHECKSUM_SHA256, (guchar *)gz.data(), gz.size());
-        bool verified = hash == digest;
-        g_free(digest);
-        if (!verified)
-          throw Error("内核校验失败");
-        auto file = data / "mihomo.download.gz";
-        save(file, gz);
-        command({"gzip", "-df", file.string()});
-        fs::permissions(data / "mihomo.download", fs::perms::owner_all);
-        fs::rename(data / "mihomo.download", binary);
+        const fs::path bundled = "/usr/lib/freecat/mihomo";
+        if (fs::is_regular_file(bundled)) {
+          auto bytes = readFile(bundled);
+          save(binary, bytes);
+          fs::permissions(binary, fs::perms::owner_all);
+          save(data / "managed.sha256", hash + " " + sha(bytes));
+        } else {
+          auto gz = request("https://github.com/MetaCubeX/mihomo/releases/"
+                            "download/v1.19.35/mihomo-linux-" +
+                                arch + "-v1.19.35.gz",
+                            "GET", "", "", true)
+                        .data;
+          auto digest = g_compute_checksum_for_data(
+              G_CHECKSUM_SHA256, (guchar *)gz.data(), gz.size());
+          bool verified = hash == digest;
+          g_free(digest);
+          if (!verified)
+            throw Error("内核校验失败");
+          auto file = data / "mihomo.download.gz";
+          save(file, gz);
+          command({"gzip", "-df", file.string()});
+          fs::permissions(data / "mihomo.download", fs::perms::owner_all);
+          fs::rename(data / "mihomo.download", binary);
+        }
       }
     }
     for (auto &[name, file] : geoNames) {
       auto dest = data / file;
       if (fs::exists(dest) && fs::file_size(dest) > 1024)
         continue;
+      auto bundled = fs::path("/usr/share/freecat") / file;
+      if (fs::is_regular_file(bundled) && fs::file_size(bundled) > 1024) {
+        save(dest, readFile(bundled));
+        continue;
+      }
       // Only fetch rules referenced by this profile on the critical path.
       bool dat = yaml.find("geodata-mode: true") != string::npos;
       bool needed = name == "geosite.dat"

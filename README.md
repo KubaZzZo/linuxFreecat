@@ -4,7 +4,7 @@
 
 [![下载最新版](https://img.shields.io/github/v/release/KubaZzZo/linuxFreecat?style=for-the-badge&label=%E4%B8%8B%E8%BD%BD%E6%9C%80%E6%96%B0%E7%89%88&color=087F70)](https://github.com/KubaZzZo/linuxFreecat/releases/latest)
 
-**FreeCat Linux v2.4.0**　统一概览、侧栏与托盘的连接状态，支持出站异常诊断和重新优选。概览独立解析当前线路，节点页新增收藏与最近使用。可选关闭窗口收至托盘，退出账号需确认。安装包与源码包由 `make package` 生成到 `dist/2.4.0/`。上方链接指向 GitHub 已发布版本。
+**FreeCat Linux v2.5.0**　安装包预置 Mihomo v1.19.35 和四份 Geo 数据，首次登录及启动无需在线下载这些运行组件。内核和规则库仍可在设置中更新。安装包与源码包由 `make package` 生成到 `dist/2.5.0/`。上方链接指向 GitHub 已发布版本。
 
 **Ubuntu 24.04 及以上 · amd64**　[安装与校验](#安装) · [快速上手](#快速上手) · [历史版本](https://github.com/KubaZzZo/linuxFreecat/releases) · [反馈问题](https://github.com/KubaZzZo/linuxFreecat/issues)
 
@@ -38,13 +38,13 @@
 
 当前预编译包面向 **Ubuntu 24.04 及以上的 amd64 桌面**。请先用 `dpkg --print-architecture` 确认架构。其他发行版或 ARM64 设备可参考[源码构建](#源码构建)。
 
-将 `freecat_2.4.0_amd64.deb` 和同名的 `.sha256` 校验文件放在同一目录，在该目录中校验并安装或升级。
+将 `freecat_2.5.0_amd64.deb` 和同名的 `.sha256` 校验文件放在同一目录，在该目录中校验并安装或升级。安装包包含客户端、Mihomo 内核和 Geo 数据，下载体积会大于旧版本。
 
 ```sh
-sha256sum -c freecat_2.4.0_amd64.deb.sha256 && sudo apt install ./freecat_2.4.0_amd64.deb
+sha256sum -c freecat_2.5.0_amd64.deb.sha256 && sudo apt install ./freecat_2.5.0_amd64.deb
 ```
 
-安装后从应用菜单打开 **自由猫 FreeCat**，或在终端以普通用户运行 `freecat`。首次使用需要联网获取网关、订阅、内核和规则库。
+安装后从应用菜单打开 **自由猫 FreeCat**，或在终端以普通用户运行 `freecat`。首次使用仍需联网获取网关和账号订阅，Mihomo 与 Geo 运行组件已随包提供。
 
 ## 快速上手
 
@@ -65,7 +65,7 @@ sha256sum -c freecat_2.4.0_amd64.deb.sha256 && sudo apt install ./freecat_2.4.0_
 
 ## 使用注意事项
 
-- 登录后同步订阅并启动 Mihomo。优先使用 PATH 中的 mihomo，其次使用当前用户数据目录里的内核。缺少时自动从 GitHub 下载官方 v1.19.35，核验压缩包 SHA-256 后解压。首次下载还需要访问 MetaCubeX 的四个 Geo 资源。桌面包不包含内核或规则库。
+- 登录后同步订阅并启动 Mihomo。优先使用 PATH 中的 mihomo，其次使用当前用户数据目录里的内核，再使用安装包预置的官方 v1.19.35。包内核验压缩包 SHA-256，首次启动时复制到当前用户数据目录。源码构建或包内组件缺失时，客户端仍会从 GitHub 下载并校验内核。四份 Geo 数据随安装包提供，首次启动时复制到当前用户数据目录，避免登录关键路径下载。设置中的组件更新仍会联网获取较新版本。
 - 再次打开会恢复登录态并自动启动内核，有本地订阅时先加载节点再同步。系统代理和 TUN 仍需按需开启。概览页的模式、系统代理与 TUN 会立即应用。端口或局域网设置需在设置页点击「应用」。开启局域网会开放未认证代理，仅在可信网络使用。策略组支持测速，选择器组可以切换节点。
 - 默认混合端口 7890。Mihomo 的控制器仅监听 127.0.0.1:9090，使用随机密钥。默认关闭窗口会退出程序。在「设置 → 启动与连接」勾选「关闭窗口时收至托盘」后，关闭窗口会保留连接，托盘不可用时最小化到任务栏。可从设置或托盘选择「退出自由猫」。断开或正常退出时，客户端会逐项恢复接管前的系统代理设置，保留运行期间手动修改的值。快照只保存在内存中，强制结束进程后请检查系统代理。GNOME 需要 gsettings，KDE 需要同版本的 kreadconfig 和 kwriteconfig（5 或 6）。
 - 使用 COS 公布的 HTTPS 域名及原始订阅地址，不跳过证书检查。遇到访问控制拒绝时请联系服务商。订阅下载默认使用 `freecatencua/v`，按 Mirage 兼容格式解密后校验 YAML。已有设置优先，升级后可在设置的「订阅 UA」中切换，普通订阅可填 `FlClash`。拒绝访问或解密失败时不会自动切换 UA。默认 24 小时刷新，可由订阅响应调整。密码只在当前进程中用于 401 重登一次，重启后登录失效请退出账号再登录。
@@ -222,9 +222,11 @@ sudo apt install build-essential pkg-config libgtk-3-dev libayatana-appindicator
 make freecat tests
 ./build/tests
 ./build/freecat
-# 可选，生成 Debian 安装包和源码包，输出到 dist/2.4.0/
+# 可选，生成 Debian 安装包和源码包，输出到 dist/2.5.0/
 make package
 ```
+
+Debian 包构建需要联网下载 Mihomo 和 Geo 资源，并在打包前逐个校验 SHA-256。安装后的首次启动使用包内组件，不需要再次下载它们。若构建机安装了 `aria2`，脚本会并行分段下载并将资源缓存到 `build/package-components/`。中断后重跑 `make package` 可以续传。
 
 ## 隔离集成测试
 

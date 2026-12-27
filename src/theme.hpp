@@ -34,17 +34,18 @@ string themeCSS(bool dark) {
  window,viewport,scrolledwindow {background:@bg;color:@ink;}
  window,menu {font-family:"Noto Sans CJK SC","Source Han Sans SC","Microsoft YaHei",Sans;font-size:14px;font-weight:400;}
  label,image {color:inherit;}
- .side {background:@rail;border-right:1px solid @line;padding:20px 12px 14px;}
- .page {padding:0 24px 12px;}
- .top {padding:14px 24px 10px;}
+ .side {background:@rail;border-right:1px solid @line;padding:16px 10px 12px;min-width:148px;}
+ .page {padding:0 16px 10px;min-width:0;}
+ .top {padding:10px 16px 8px;min-width:0;}
  .foot {padding:5px 24px 9px;}
  .brand {font-size:21px;font-weight:700;}
  .title {font-size:22px;font-weight:700;}
  .sub {font-size:15px;font-weight:700;}
  .small {font-size:12px;color:@muted;}
  .mono,spinbutton,spinbutton entry,textview text {font-family:"DejaVu Sans Mono","Noto Sans Mono CJK SC","Noto Sans CJK SC",monospace;font-feature-settings:"tnum";}
- .card,.tile {background:@surface;border:1px solid @line;border-radius:12px;padding:12px 16px;}
- .tile {padding:9px 10px;}
+ .card,.tile {background:@surface;border:1px solid @line;border-radius:12px;padding:10px 12px;min-width:0;}
+ .tile {padding:6px 8px;}
+ .tile .chip {padding:1px 5px;}
  .overview .card {padding:7px 16px;}
  .exit-row button {min-height:22px;padding:1px 7px;font-size:13px;}
  .route-strip {background:@tint;color:@ink;border:1px solid alpha(@accent,0.24);border-radius:12px;padding:10px 14px;}
@@ -60,15 +61,22 @@ string themeCSS(bool dark) {
  button:hover {background:@rail;border-color:@muted;}
  entry:focus,button:focus {border-color:@accent;}
  button:disabled {color:@muted;}
- button.flat {border:1px solid transparent;background:transparent;padding:2px 6px;}
+ button.flat {border:1px solid transparent;background:transparent;padding:2px 6px;min-width:0;}
  button.flat:hover {background:alpha(@muted,0.1);}
- button.nav {padding:5px 12px;}
+ button.nav {padding:5px 10px;outline-style:none;outline-width:0;}
+ button.nav:focus {border-color:transparent;box-shadow:none;outline-style:none;outline-width:0;}
  .segments {background:@rail;padding:3px;border-radius:9px;}
  button.active,button.active:hover {background:@tint;color:@accent;font-weight:700;}
  .segments button.active {background:@surface;border-color:@line;}
  button.primary {background:#0c7565;color:white;border-color:#0c7565;font-weight:700;}
  button.primary:hover {background:#095e51;}
  .chip {padding:3px 7px;border-radius:6px;background:@rail;color:@muted;font-size:12px;}
+ .region {padding:3px 6px;border-radius:6px;background:@tint;color:@accent;font-size:12px;font-weight:700;}
+ .support-actions button {padding:2px 7px;}
+ .filters flowboxchild {padding:0;background:transparent;}
+ .filters button.flat {padding:2px 5px;font-size:13px;}
+ .danger {color:@bad;border-color:alpha(@bad,0.55);background:transparent;}
+ .metric-card {padding:7px 10px;border-radius:9px;background:@surface;border:1px solid @line;}
  .upload {color:@upload;}
  .accent {color:@accent;}
  .good {color:@good;}
