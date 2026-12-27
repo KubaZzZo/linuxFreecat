@@ -1,12 +1,15 @@
 #pragma once
 #include "io.hpp"
+#include <deque>
 #include <maxminddb.h>
 #include <mutex>
 #include <sstream>
 
 struct CoreLog {
   mutex guard;
-  vector<string> lines;
+  static constexpr size_t capacity = 2048;
+  deque<string> lines;
+  size_t dropped = 0;
   void append(string line) {
     if (line.empty() || !g_utf8_validate(line.c_str(), line.size(), nullptr)) return;
     auto lower = line;
@@ -15,13 +18,18 @@ struct CoreLog {
                      "passwd", "cookie", "private-key", "bearer ", "subscription", "?"})
       if (lower.find(key) != string::npos) return;
     lock_guard<mutex> lock(guard);
-    if (lines.size() == 100) lines.erase(lines.begin());
+    if (lines.size() == capacity) {
+      lines.pop_front();
+      ++dropped;
+    }
     lines.push_back(move(line));
   }
-  vector<string> take() {
+  vector<string> take(size_t *lost = nullptr) {
     lock_guard<mutex> lock(guard);
-    vector<string> result;
-    result.swap(lines);
+    if (lost) *lost = dropped;
+    dropped = 0;
+    vector<string> result(make_move_iterator(lines.begin()), make_move_iterator(lines.end()));
+    lines.clear();
     return result;
   }
   void drain(int fd) {
@@ -70,6 +78,7 @@ struct Connection {
   int64_t up = 0, down = 0;
 
   string ip{};
+  double upRate = -1, downRate = -1;
   bool used(const string &group, const string &member) const {
     for (size_t i = 1; i < chain.size(); ++i)
       if (chain[i] == group && chain[i - 1] == member) return true;
@@ -83,6 +92,7 @@ struct Connection {
 
 struct ConnectionList {
   vector<Connection> rows;
+  double sampledAt = 0;
   long rss = 0;
   int64_t up = 0, down = 0;
   static ConnectionList decode(J root) {
@@ -118,6 +128,8 @@ struct ConnectionList {
   }
   static ConnectionList inspect(string key, int pid, fs::path path) {
     auto list = fetch(key);
+    sort(list.rows.begin(), list.rows.end(),
+         [](const auto &a, const auto &b) { return a.id < b.id; });
     ifstream status("/proc/" + to_string(pid) + "/status");
     string word;
     while (status >> word)
@@ -129,8 +141,23 @@ struct ConnectionList {
     }
     return list;
   }
+  // Both snapshots come from inspect(), in connection ID order.
+  void sampleRates(const ConnectionList &previous, double seconds) {
+    auto prior = previous.rows.begin();
+    for (auto &row : rows) {
+      row.upRate = row.downRate = -1;
+      if (seconds <= 0 || seconds > 6) continue;
+      while (prior != previous.rows.end() && prior->id < row.id) ++prior;
+      if (prior == previous.rows.end() || prior->id != row.id) continue;
+      row.upRate = max(0., (double(row.up) - prior->up) / seconds);
+      row.downRate = max(0., (double(row.down) - prior->down) / seconds);
+    }
+  }
   static ConnectionList fetch(const string &key) {
-    return decode(parse(request(local + "/connections", "GET", "",
-                                "Authorization: Bearer " + key).data).get());
+    auto response = request(local + "/connections", "GET", "", "Authorization: Bearer " + key);
+    const double received = g_get_monotonic_time() / 1000000.;
+    auto list = decode(parse(response.data).get());
+    list.sampledAt = received;
+    return list;
   }
 };

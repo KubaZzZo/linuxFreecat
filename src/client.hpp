@@ -1251,35 +1251,48 @@ public:
     return results;
   }
   unsigned long generation = 0;
-  bool exited() {
-    if (!pid || waitpid(pid, nullptr, WNOHANG) != pid)
-      return false;
-    pid = 0;
-    stop();
-    return true;
-  }
-  void stop() {
+  void resetCoreState() {
     relayGroup.clear();
     preRelayNode.clear();
     options.tun = false;
+    ++generation;
+    groups.clear();
+    protocols.clear();
+    delays.clear();
+  }
+  bool reapExited() {
+    if (!pid || waitpid(pid, nullptr, WNOHANG) != pid)
+      return false;
+    pid = 0;
+    resetCoreState();
+    return true;
+  }
+  bool exited() {
+    if (!reapExited()) return false;
+    desktop.set(0);
+    return true;
+  }
+  void stop() {
     if (pid) {
       kill(pid, SIGTERM);
-      for (int i = 0; i < 50; i++) {
-        if (waitpid(pid, nullptr, WNOHANG) != 0) {
+      const auto deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+      for (int delay = 2000;; delay = min(100000, delay * 2)) {
+        auto result = waitpid(pid, nullptr, WNOHANG);
+        if (result == pid || (result < 0 && errno == ECHILD)) {
           pid = 0;
           break;
         }
-        usleep(100000);
+        auto remaining = deadline - g_get_monotonic_time();
+        if (remaining <= 0) break;
+        usleep(min<gint64>(delay, remaining));
       }
       if (pid) {
         kill(pid, SIGKILL);
-        waitpid(pid, nullptr, 0);
+        while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
         pid = 0;
       }
     }
-    ++generation;
-    groups.clear();
-    delays.clear();
+    resetCoreState();
     if (desktop.active)
       desktop.set(0);
   }
@@ -1482,6 +1495,9 @@ public:
   void start(bool prepared = false) {
     if (pid)
       return;
+    // Detach buffered output from any previous process. Its reader owns the
+    // old shared queue until the pipe closes and cannot mix sessions.
+    coreLog = make_shared<CoreLog>();
     if (!prepared)
       apply(options);
     Catalog catalog;
@@ -1543,7 +1559,10 @@ public:
   }
   void logout() {
     ++refreshRevision;
-    stop();
+    // Desktop restoration can fail independently of local account cleanup.
+    exception_ptr restoreFailure;
+    try { stop(); }
+    catch (const Error &) { restoreFailure = current_exception(); }
     resumedRoute = false;
     if (automatic()) {
       options.preferOriginal = true;
@@ -1552,15 +1571,27 @@ public:
     }
     quality = {};
     options.provider.clear();
-    for (auto f : {raw, run, data / "raw_sub.yaml.previous", data / "runtime_config.yaml.previous",
-                   data / "candidate.raw", data / "candidate.yaml", cfg / "auth.json",
-                   verifiedPath, fs::path(verifiedPath.string() + ".new")})
-      fs::remove(f);
+    // save() stages every write beside its destination, including backups.
+    bool incomplete = false;
+    for (const auto &file : {cfg / "auth.json", raw, run, data / "raw_sub.yaml.previous",
+                             data / "runtime_config.yaml.previous", data / "candidate.raw",
+                             data / "candidate.yaml", data / "pending-update", verifiedPath,
+                             historyPath}) {
+      for (const auto &path : {file, fs::path(file.string() + ".new")}) {
+        error_code ec;
+        fs::remove(path, ec);
+        if (ec) incomplete = true;
+      }
+    }
     jwt.clear();
     password.clear();
     email.clear();
     due = 0;
     fraction = 0;
+    usedBytes = totalBytes = 0;
+    expiryKnown = false;
+    expires = 0;
+    selectionWarning.clear();
     hasPlan = false;
     lastRefresh = 0;
     planName.clear();
@@ -1570,7 +1601,7 @@ public:
     switchGuards.clear();
     routeAttempts = {};
     persist();
-    fs::remove(historyPath);
-    fs::remove(historyPath.string() + ".new");
+    if (incomplete) throw Error("账号文件未完全清除，请检查配置和数据目录权限");
+    if (restoreFailure) rethrow_exception(restoreFailure);
   }
 };

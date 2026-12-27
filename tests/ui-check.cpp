@@ -147,10 +147,33 @@ int main(int argc, char **argv) {
   delayed.set_value({{"Local", 87}});
   w.finishTest();
   assert(w.client.delays.at("Local") == 87);
+  {
+    promise<Client::Measurements> stale;
+    w.testing = stale.get_future();
+    w.testGeneration = w.client.generation + 1;
+    stale.set_exception(make_exception_ptr(Error("expired probe")));
+    auto prior = w.logText();
+    w.finishTest();
+    assert(w.logText() == prior && w.client.delays.at("Local") == 87);
+  }
   assert(!w.client.exited());
   w.next = time(nullptr) + 60;
   while (w.meter.valid())
     gtk_main_iteration();
+  {
+    promise<Traffic::Sample> oldMeter;
+    w.meter = oldMeter.get_future();
+    w.sampling = -1;
+    oldMeter.set_exception(make_exception_ptr(Error("expired meter")));
+    caption(w.up, "current sample");
+    w.tick();
+    assert(string(gtk_label_get_text(GTK_LABEL(w.up))) == "current sample");
+    w.traffic.owner = -1;
+    w.render();
+    assert(!w.next && !w.nextHistory && w.traffic.samples.empty());
+    assert(string(gtk_label_get_text(GTK_LABEL(w.up))) == "↑  -- KiB/s");
+    w.next = time(nullptr) + 60;
+  }
   w.traffic.samples.clear();
   for (int i = 0; i <= 30; i++) {
     double d =
@@ -228,6 +251,12 @@ int main(int argc, char **argv) {
   assert(!w.nodeFilter && entry(w.search).empty());
   gtk_combo_box_set_active(GTK_COMBO_BOX(w.sortBy), 1);
   assert(!gtk_widget_get_visible(w.empty));
+  auto reusedNode = gtk_grid_get_child_at(GTK_GRID(w.grid), 0, 0);
+  w.showNodes();
+  assert(gtk_grid_get_child_at(GTK_GRID(w.grid), 0, 0) == reusedNode);
+  w.client.delays["Local"] = 123;
+  w.showNodes();
+  assert(gtk_grid_get_child_at(GTK_GRID(w.grid), 0, 0) != reusedNode);
   snapshot("latency-check.png");
   gtk_combo_box_set_active(GTK_COMBO_BOX(w.sortBy), 2);
   assert(gtk_combo_box_get_active(GTK_COMBO_BOX(w.sortBy)) == 2);
@@ -333,16 +362,83 @@ int main(int argc, char **argv) {
   open.down = 10485760;
   open.rows = {{"a", "files.example:443", "tcp", {"测试节点 A", "Test"}, 10240, 65536},
                {"b", "assets.example:443", "tcp", {"DIRECT"}, 2048, 8192}};
-  w.updateConnections(open, 100);
+  auto sampleConnections = [&](double when) {
+    open.sampledAt = when;
+    w.updateConnections(open);
+  };
+  sampleConnections(100);
+  auto speedLabel = w.tiles.front().speed;
+  auto secondRoot = w.tiles.back().root;
   open.rows[0].down += 204800;
-  w.updateConnections(open, 102);
-  assert(w.rates.at("a").find("100.0 KiB/s") != string::npos);
+  // Deliver an old snapshot through the real polling path. Only its
+  // acquisition time should affect the rate, regardless of GTK delay.
+  open.sampledAt = 102;
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(w.connectionPause), false);
+  promise<ConnectionList> acquired;
+  w.loadingConnections = acquired.get_future();
+  w.loadingGeneration = w.connectionGeneration;
+  w.nextConnections = Window::monotonicSeconds() + 60;
+  acquired.set_value(open);
+  w.pollConnections();
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(w.connectionPause), true);
+  assert(w.tiles.front().speed == speedLabel);
+  assert(string(gtk_label_get_text(GTK_LABEL(speedLabel))).find("100.0 KiB/s") != string::npos);
+  open.rows[0].id = "a2";
+  sampleConnections(104);
+  assert(w.tiles.back().root == secondRoot);
+  auto ordered = gtk_container_get_children(GTK_CONTAINER(w.connectionRows));
+  assert(ordered->data == w.tiles.front().root && ordered->next->data == secondRoot);
+  g_list_free(ordered);
+  assert(w.tiles.front().id == "a2" && w.activeConnections.rows.front().upRate < 0);
+  assert(string(gtk_label_get_text(GTK_LABEL(w.tiles.front().speed))) == "等待下一次采样");
+  open.rows[0].id = "a";
+  open.rows[0].down -= 204800;
+  sampleConnections(106);
+  open.rows[0].down += 204800;
+  sampleConnections(108);
+  assert(string(gtk_label_get_text(GTK_LABEL(w.tiles.front().speed))).find("100.0 KiB/s") != string::npos);
   gtk_entry_set_text(GTK_ENTRY(w.connectionSearch), "files");
   auto rows = gtk_container_get_children(GTK_CONTAINER(w.connectionRows));
   assert(g_list_length(rows) == 1);
   g_list_free(rows);
   gtk_entry_set_text(GTK_ENTRY(w.connectionSearch), "");
   snapshot("connections-check.png");
+  for (int i = 100; i < 131; ++i)
+    open.rows.push_back({"c" + to_string(i), "other.example", "tcp", {}, 0, 0});
+  sampleConnections(110);
+  open.rows.back().up = 4096;
+  sampleConnections(112);
+  gtk_button_clicked(GTK_BUTTON(w.connectionNext));
+  assert(w.tiles.size() == 3 && w.tiles.back().id == "c130");
+  assert(string(gtk_label_get_text(GTK_LABEL(w.tiles.back().speed))).find("2.0 KiB/s") != string::npos);
+  open.rows.resize(2);
+  sampleConnections(114);
+  assert(w.connectionOffset == 0 && w.tiles.size() == 2);
+  // Finish a stale read after a pause/resume cycle, before the next poll.
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(w.connectionPause), false);
+  promise<ConnectionList> delayedList;
+  w.loadingConnections = delayedList.get_future();
+  w.loadingGeneration = w.connectionGeneration;
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(w.connectionPause), true);
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(w.connectionPause), false);
+  w.nextConnections = Window::monotonicSeconds() + 60;
+  delayedList.set_value(ConnectionList{});
+  w.pollConnections();
+  assert(w.tiles.size() == 2 && !w.loadingConnections.valid());
+  string summary = gtk_label_get_text(GTK_LABEL(w.connectionSummary));
+  promise<ConnectionList> failure;
+  w.loadingConnections = failure.get_future();
+  w.loadingGeneration = w.connectionGeneration;
+  w.refreshAfterClose();
+  assert(!w.nextConnections && !w.loadingGeneration);
+  w.nextConnections = Window::monotonicSeconds() + 60;
+  failure.set_exception(make_exception_ptr(Error("stale")));
+  w.pollConnections();
+  assert(summary == gtk_label_get_text(GTK_LABEL(w.connectionSummary)));
+  gtk_entry_set_text(GTK_ENTRY(w.connectionSearch), "no-match");
+  assert(w.tiles.empty() && w.connectionEmpty);
+  gtk_entry_set_text(GTK_ENTRY(w.connectionSearch), "");
+  assert(w.tiles.size() == 2 && !w.connectionEmpty);
   w.switchPage(2);
   settle();
   assert(w.activeConnections.rows.empty());
@@ -406,7 +502,12 @@ int main(int argc, char **argv) {
   assert(submitted == 1 && entry(w.ticketMessage).empty());
   assert(w.logText().find("sample message") == string::npos);
   cout << "Startup preferences and service checks passed" << endl;
+  auto buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(w.logView));
+  auto length = gtk_text_buffer_get_char_count(buffer);
+  w.log("Background log");
+  assert(gtk_text_buffer_get_char_count(buffer) == length);
   w.switchPage(3);
+  assert(gtk_text_buffer_get_char_count(buffer) == g_utf8_strlen(w.logText().c_str(), -1));
   w.log("未检测到 TUN 权限（测试）", "WARN");
   gtk_combo_box_set_active(GTK_COMBO_BOX(w.level), 2);
   assert(w.logText().find("WARN") != string::npos &&
@@ -443,8 +544,21 @@ int main(int argc, char **argv) {
                         TRUE);
   gtk_button_clicked(GTK_BUTTON(w.trayButton));
   assert(!gtk_widget_get_visible(w.win));
+  settle();
+  assert(w.scheduledInterval == 250);
+  w.switchPage(3);
+  auto beforeHidden = w.displayedLogs;
+  w.log("hidden event");
+  assert(w.displayedLogs == beforeHidden);
+  w.work("后台任务测试", [] {});
+  while (w.job.valid()) gtk_main_iteration();
+  assert(gtk_widget_is_sensitive(w.panel));
   gtk_menu_item_activate(GTK_MENU_ITEM(w.trayToggle));
   assert(gtk_widget_get_visible(w.win));
+  assert(w.displayedLogs.find("hidden event") != string::npos);
+  settle();
+  settle();
+  assert(w.scheduledInterval == 40);
   gtk_button_clicked(GTK_BUTTON(w.trayButton));
   g_signal_emit_by_name(w.indicator, APP_INDICATOR_SIGNAL_CONNECTION_CHANGED,
                         FALSE);
@@ -459,6 +573,38 @@ int main(int argc, char **argv) {
     assert(w.client.pid && !w.client.groups.empty());
     w.client.stop();
   }
+  if (w.client.pid) w.client.stop();
+  {
+    auto originalExecute = w.client.desktop.execute;
+    auto originalAutomatic = w.client.options.trojanHosts;
+    w.client.options.trojanHosts = snapshotHosts(bundledEndpoints);
+    w.client.desktop.active = true;
+    w.client.desktop.changes = {{"", "mode", "none", "manual"}};
+    w.client.desktop.execute = [](vector<string>) -> string { throw Error("isolated restore failure"); };
+    w.handleCoreExit(Window::monotonicSeconds(), Reconnect{false, true}, true);
+    assert(w.reconnect.pending() && !w.client.pid);
+    waitForJob();
+    assert(w.reconnect.pending());
+    w.client.desktop.active = false;
+    w.client.desktop.changes.clear();
+    w.client.desktop.execute = move(originalExecute);
+    w.client.options.trojanHosts = move(originalAutomatic);
+  }
+  auto previousLog = w.client.coreLog;
+  caption(w.diagnosis, "old session");
+  gtk_widget_show(w.diagnosis);
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(w.pause), true);
+  gtk_entry_set_text(GTK_ENTRY(w.filter), "hidden event");
+  gtk_button_clicked(GTK_BUTTON(w.logout));
+  waitForJob();
+  previousLog->append("old core event");
+  w.tick();
+  assert(w.client.jwt.empty() && !w.client.pid && w.client.protocols.empty());
+  assert(!w.client.usedBytes && !w.client.totalBytes && !w.client.expires && !w.client.expiryKnown);
+  assert(w.logText().find("hidden event") == string::npos &&
+         w.logText().find("old core event") == string::npos);
+  assert(!checked(w.pause) && entry(w.filter).empty() && !gtk_widget_get_visible(w.diagnosis));
+  assert(string(gtk_label_get_text(GTK_LABEL(w.diagnosis))).empty());
   gtk_window_close(GTK_WINDOW(w.win));
   gtk_main();
   w.client.stop();

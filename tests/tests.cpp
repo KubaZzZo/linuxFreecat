@@ -47,6 +47,19 @@ void checkDesktopRollback() {
 }
 int main(int argc, char **argv) {
   checkDesktopRollback();
+  {
+    CoreLog queue;
+    size_t lost = 0;
+    for (size_t i = 0; i < CoreLog::capacity; ++i) queue.append(to_string(i));
+    queue.append("Authorization: filtered");
+    auto batch = queue.take(&lost);
+    assert(!lost && batch.size() == CoreLog::capacity && batch.front() == "0" &&
+           batch.back() == to_string(CoreLog::capacity - 1));
+    for (size_t i = 0; i < CoreLog::capacity + 13; ++i) queue.append(to_string(i));
+    batch = queue.take(&lost);
+    assert(lost == 13 && batch.size() == CoreLog::capacity && batch.front() == "13");
+    assert(queue.take(&lost).empty() && !lost);
+  }
   umask(0077);
   curl_global_init(CURL_GLOBAL_DEFAULT);
   if (argc == 2 && string(argv[1]) == "--route-speed") {
@@ -87,6 +100,21 @@ external-controller: 0.0.0.0:4444
   assert(guard.penalty("old", 129) == 15 && !guard.penalty("old", 130));
   assert(!guard.penalty("other", 11));
   assert(!Connection::safeId("../all") && !Connection::safeId(""));
+  {
+    ConnectionList old, fresh;
+    old.rows = {{"a", "", "", {}, 8, 16}, {"c", "", "", {}, 32, 64},
+                {"d", "", "", {}, 20, 40}};
+    fresh.rows = {{"b", "", "", {}, 20, 40}, {"c", "", "", {}, 16, 128},
+                  {"d", "", "", {}, 100, 40}};
+    fresh.sampleRates(old, 2);
+    assert(fresh.rows[0].upRate < 0 && fresh.rows[0].downRate < 0);
+    assert(fresh.rows[1].upRate == 0 && fresh.rows[1].downRate == 32);
+    assert(fresh.rows[2].upRate == 40 && fresh.rows[2].downRate == 0);
+    for (double gap : {0., -1., 6.1}) {
+      fresh.sampleRates(old, gap);
+      assert(fresh.rows[2].upRate < 0 && fresh.rows[2].downRate < 0);
+    }
+  }
   assert(!resume.sample(4000, 3000));
   assert(!resume.sample(6000, 5000));
   assert(resume.sample(15000, 5100));
@@ -601,7 +629,19 @@ proxies:
       assert(!local.preferOriginal && local.fallbackVersion == sha(profile));
       assert(local.trojanHosts->size() == 1);
       fs::remove(fresh.fallbackFile);
+      vector<fs::path> staged;
+      for (const auto &file : {fresh.cfg / "auth.json", fresh.raw, fresh.run,
+               fresh.data / "candidate.raw", fresh.data / "candidate.yaml",
+               fresh.data / "pending-update",
+               fresh.data / "raw_sub.yaml.previous", fresh.data / "runtime_config.yaml.previous",
+               fresh.verifiedPath, fresh.historyPath}) {
+        staged.emplace_back(file.string() + ".new");
+        save(staged.back(), "fixture");
+      }
+      save(fresh.data / "unrelated.new", "keep");
       fresh.logout();
+      for (auto &file : staged) assert(!fs::exists(file));
+      assert(readFile(fresh.data / "unrelated.new") == "keep");
       assert(!fs::exists(path) && !fresh.resumedRoute);
       assert(fresh.automatic());
     }

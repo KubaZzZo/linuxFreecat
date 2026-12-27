@@ -4,7 +4,7 @@
 
 [![下载最新版](https://img.shields.io/github/v/release/KubaZzZo/linuxFreecat?style=for-the-badge&label=%E4%B8%8B%E8%BD%BD%E6%9C%80%E6%96%B0%E7%89%88&color=087F70)](https://github.com/KubaZzZo/linuxFreecat/releases/latest)
 
-**FreeCat Linux v2.3.0**　支持加密订阅，默认按延迟排序，首次连接并行优选。安装包与源码包由 `make package` 生成到 `dist/2.3.0/`。上方链接指向 GitHub 已发布版本。
+**FreeCat Linux v2.3.3**　改善内核异常退出后的代理恢复，清理退出账号时的临时订阅文件，扩大内核日志缓冲，并减少节点列表无变化时的界面重建。安装包与源码包由 `make package` 生成到 `dist/2.3.3/`。上方链接指向 GitHub 已发布版本。
 
 **Ubuntu 24.04 及以上 · amd64**　[安装与校验](#安装) · [快速上手](#快速上手) · [历史版本](https://github.com/KubaZzZo/linuxFreecat/releases) · [反馈问题](https://github.com/KubaZzZo/linuxFreecat/issues)
 
@@ -38,10 +38,10 @@
 
 当前预编译包面向 **Ubuntu 24.04 及以上的 amd64 桌面**。请先用 `dpkg --print-architecture` 确认架构。其他发行版或 ARM64 设备可参考[源码构建](#源码构建)。
 
-将 `freecat_2.3.0_amd64.deb` 和同名的 `.sha256` 校验文件放在同一目录，在该目录中校验并安装或升级。
+将 `freecat_2.3.3_amd64.deb` 和同名的 `.sha256` 校验文件放在同一目录，在该目录中校验并安装或升级。
 
 ```sh
-sha256sum -c freecat_2.3.0_amd64.deb.sha256 && sudo apt install ./freecat_2.3.0_amd64.deb
+sha256sum -c freecat_2.3.3_amd64.deb.sha256 && sudo apt install ./freecat_2.3.3_amd64.deb
 ```
 
 安装后从应用菜单打开 **自由猫 FreeCat**，或在终端以普通用户运行 `freecat`。首次使用需要联网获取网关、订阅、内核和规则库。
@@ -222,7 +222,7 @@ sudo apt install build-essential pkg-config libgtk-3-dev libayatana-appindicator
 make freecat tests
 ./build/tests
 ./build/freecat
-# 可选，生成 Debian 安装包和源码包，输出到 dist/2.3.0/
+# 可选，生成 Debian 安装包和源码包，输出到 dist/2.3.3/
 make package
 ```
 
