@@ -3,7 +3,7 @@ set -eu
 cd "$(dirname "$0")/.."
 mkdir -p dist
 arch=$(dpkg --print-architecture)
-version=2.1.1
+version=2.1.2
 out="dist/freecat_${version}_${arch}.deb"
 stage=$(mktemp -d)
 chmod 755 "$stage"

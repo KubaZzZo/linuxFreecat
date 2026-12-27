@@ -16,6 +16,8 @@ int main(int argc, char **argv) {
   json_object_object_del(fixture.get(), "trusted_endpoint_version");
   save(settings, str(fixture.get()));
   Window w;
+  assert(!w.job.valid() && gtk_widget_is_sensitive(w.email) &&
+         gtk_widget_is_sensitive(w.password));
   g_object_set(gtk_settings_get_default(), "gtk-enable-tooltips", FALSE,
                nullptr);
   auto snapshot = [&](const char *filename) {
@@ -98,6 +100,33 @@ int main(int argc, char **argv) {
     w.render();
   }
   assert(app_indicator_get_menu(w.indicator));
+  {
+    auto originalSend = w.client.send;
+    auto originalHost = w.client.host;
+    auto originalRefresh = w.client.lastRefresh;
+    auto originalDue = w.client.due;
+    w.client.host = "https://gateway.invalid";
+    w.client.lastRefresh = 0;
+    w.client.due = time(nullptr);
+    promise<void> release;
+    auto wait = release.get_future().share();
+    w.client.send = [wait](string, string, string, string, string) -> Response {
+      wait.wait();
+      throw Error("stale download must be ignored");
+    };
+    w.checkSubscription(w.client.due);
+    assert(w.startupDownload.valid() && !w.job.valid() && gtk_widget_is_sensitive(w.panel));
+    // A newer refresh invalidates the pending startup response.
+    ++w.client.refreshRevision;
+    release.set_value();
+    w.startupDownload.wait();
+    w.checkSubscription(w.client.due);
+    assert(!w.startupDownload.valid() && !w.job.valid());
+    w.client.send = originalSend;
+    w.client.host = originalHost;
+    w.client.lastRefresh = originalRefresh;
+    w.client.due = originalDue;
+  }
   assert(app_indicator_get_status(w.indicator) == APP_INDICATOR_STATUS_ACTIVE);
   promise<Client::Measurements> delayed;
   w.testing = delayed.get_future();

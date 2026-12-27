@@ -4,7 +4,7 @@
 
 [![下载最新版](https://img.shields.io/github/v/release/KubaZzZo/linuxFreecat?style=for-the-badge&label=%E4%B8%8B%E8%BD%BD%E6%9C%80%E6%96%B0%E7%89%88&color=087F70)](https://github.com/KubaZzZo/linuxFreecat/releases/latest)
 
-**本地构建 v2.1.1**　新配置默认启用自动选线，匹配自由猫内置入口并检测连通性。安装包与源码包由 `make package` 生成到 `dist/`。上方链接指向 GitHub 已发布版本。
+**本地构建 v2.1.2**　登录页可立即输入，恢复缓存会话时后台下载订阅。新配置默认启用自动选线。安装包与源码包由 `make package` 生成到 `dist/`。上方链接指向 GitHub 已发布版本。
 
 **Ubuntu 24.04 及以上 · amd64**　[安装与校验](#安装) · [快速上手](#快速上手) · [历史版本](https://github.com/KubaZzZo/linuxFreecat/releases) · [反馈问题](https://github.com/KubaZzZo/linuxFreecat/issues)
 
@@ -38,10 +38,10 @@
 
 当前预编译包面向 **Ubuntu 24.04 及以上的 amd64 桌面**。请先用 `dpkg --print-architecture` 确认架构。其他发行版或 ARM64 设备可参考[源码构建](#源码构建)。
 
-将 `freecat_2.1.1_amd64.deb` 和同名的 `.sha256` 校验文件放在同一目录，在该目录中校验并安装或升级。
+将 `freecat_2.1.2_amd64.deb` 和同名的 `.sha256` 校验文件放在同一目录，在该目录中校验并安装或升级。
 
 ```sh
-sha256sum -c freecat_2.1.1_amd64.deb.sha256 && sudo apt install ./freecat_2.1.1_amd64.deb
+sha256sum -c freecat_2.1.2_amd64.deb.sha256 && sudo apt install ./freecat_2.1.2_amd64.deb
 ```
 
 安装后从应用菜单打开 **自由猫 FreeCat**，或在终端以普通用户运行 `freecat`。首次使用需要联网获取网关、订阅、内核和规则库。
@@ -100,6 +100,7 @@ sha256sum -c freecat_2.1.1_amd64.deb.sha256 && sudo apt install ./freecat_2.1.1_
 
 ## 启动、诊断与支持
 
+- 登录页打开时预取网关名单，输入账号无需等候。点击登录后再探测网关，也可先点「重选网关」。恢复登录且有可用缓存时，默认先启动内核，后台下载订阅期间仍可操作，应用新配置时会暂时禁用相关控件。启用「启动后自动连接」仍会先等待同步成功。
 - 「设置」中的「登录桌面时启动」和「启动后自动连接」默认关闭，分别控制桌面登录时启动已安装的 /usr/bin/freecat 和订阅同步成功后自动连接。自启动文件位于用户配置目录的 autostart/freecat-linux.desktop。卸载前可取消勾选。
 - 从休眠唤醒后，客户端检查此前运行的内核，尝试恢复已退出的内核和原连接方式，并在原先已连接时刷新订阅。手动停止后不会因唤醒而启动。
 - 开启本地转发后，概览通过混合端口检查 Google 和 Cloudflare 的 HTTPS 204 响应。结果仅代表当前规则下这两个地址的连通性。「协议与网关」中的「网络诊断」还能检查 COS、当前网关、本地订阅和控制器。
@@ -212,6 +213,12 @@ make package
 ```
 
 ## 隔离集成测试
+
+### WSL 代理路径核验
+
+在 WSL 中安装编译依赖及 iproute2，确保本地已有客户端订阅缓存。暂停 Windows 代理和 TUN，确认信任内置入口后，在项目目录运行 `bash scripts/test-wsl.sh --cached --trust-bundled --strict`。测试使用缓存节点凭据，不会重新登录。测试端口为 17890 和 9090。
+
+严格测试在临时配置中加入内置入口的 IPv4 解析结果，要求订阅允许使用 hosts 且没有重复的顶层 hosts 字段。全局和规则模式分别核对 HTTPS 源端口、Mihomo 连接链、Linux 进程的已连接套接字和 eth 网卡路由，并在同一 TLS 连接检查 www.google.com 的 HTTP 204 响应。最后停止测试内核，确认本地端口拒绝连接。去掉 `--strict` 可用订阅原有 DNS 对照。仅凭测速地址返回 204 无法证明实际转发路径。
 
 ### 自动选线速度测试
 

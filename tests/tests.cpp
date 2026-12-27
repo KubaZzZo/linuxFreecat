@@ -1,5 +1,6 @@
 #include "client.hpp"
 #include <cassert>
+#include <utility>
 void checkDesktopRollback() {
   Desktop desktop;
   map<string, string> values;
@@ -768,6 +769,17 @@ proxies:
            "https://new.example");
     c.resumeSession(false, false);
     assert(c.pid && downloads == 1);
+    {
+      auto pass = exchange(c.password, {});
+      auto pending = c.prefetchSubscription();
+      pending.wait();
+      assert(downloads == 2 && c.pid && readFile(c.raw) == good);
+      auto revision = c.refreshRevision;
+      c.refresh(&pending);
+      assert(!pending.valid() && c.refreshRevision == revision + 1 &&
+             c.usedBytes == 3 && c.due - c.lastRefresh == 6 * 3600);
+      c.password = pass;
+    }
     c.stop();
     c.resumeSession(false, false);
     assert(!c.pid);

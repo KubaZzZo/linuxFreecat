@@ -540,6 +540,7 @@ struct Window {
       mark(nav[i], "active", i == page);
     if (p == 3 && !checked(pause)) showLogs();
     if (p == 4) nextConnections = 0;
+    if (p == 2 && !job.valid()) permissions();
     caption(title, pages[p]);
     if (p == 1 && !job.valid())
       showNodes();
@@ -602,6 +603,7 @@ struct Window {
     if (drawing || job.valid())
       return;
     auto o = client.options;
+    if (!o.tun) permissions();
     if (!o.tun && !capable) {
       switchPage(2);
       toast("请先检查 TUN 权限，授权后点击重新检测", "WARN");
@@ -1024,7 +1026,7 @@ struct Window {
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(closeOldToggle), c.closeOld);
     gtk_widget_set_sensitive(system, c.pid || c.desktop.active);
     gtk_widget_set_sensitive(tun, fs::exists(c.raw));
-    permissions();
+    if (page == 2) permissions();
     for (int i = 0; i < 3; i++) {
       bool active = c.options.mode == ids[i];
       mark(modes[i], "active", active);
@@ -1122,6 +1124,29 @@ struct Window {
                 "delay");
       return make_pair(node, delay);
     });
+  }
+  future<Client::Subscription> startupDownload;
+  unsigned long downloadRevision = 0;
+  string downloadHost;
+  void checkSubscription(time_t now) {
+    if (startupDownload.valid()) {
+      if (startupDownload.wait_for(0ms) != future_status::ready) return;
+      if (downloadRevision != client.refreshRevision || downloadHost != client.host ||
+          client.jwt.empty()) {
+        startupDownload = {};
+        return;
+      }
+      work("自动同步订阅", [this] { client.refresh(&startupDownload); });
+      return;
+    }
+    if (client.jwt.empty() || !client.due || now < client.due) return;
+    if (client.pid && !client.lastRefresh && client.password.empty()) {
+      downloadRevision = client.refreshRevision;
+      downloadHost = client.host;
+      startupDownload = client.prefetchSubscription();
+    } else {
+      work("自动同步订阅", [this] { client.refresh(); });
+    }
   }
   void tick() {
     auto lines = client.coreLog->take();
@@ -1286,10 +1311,8 @@ struct Window {
           }
         }
       }
-      if (!client.jwt.empty() && client.due && time(nullptr) >= client.due) {
-        work("自动同步订阅", [this] { client.refresh(); });
-        return;
-      }
+      checkSubscription(time(nullptr));
+      if (job.valid()) return;
       if (client.pid && !meter.valid() && time(nullptr) >= next) {
         next = time(nullptr) + 2;
         sampling = client.pid;
@@ -1568,6 +1591,7 @@ struct Window {
       client.cos = url;
       client.ua = ua;
       client.custom = hs;
+      ++client.refreshRevision;
       client.host.clear();
       client.bootstrap = {};
       toast("协议设置已保存，下次请求生效");
@@ -2354,9 +2378,8 @@ struct Window {
           return TRUE;
         },
         this);
-    if (client.jwt.empty())
-      work("探测可用网关", [this] { client.discover(); });
-    else
+    // monitor() already preloads the gateway list. signIn() probes on demand.
+    if (!client.jwt.empty())
       work("恢复登录并启动内核", [this] {
         client.due = time(nullptr) + 5;
         client.startSession();

@@ -697,37 +697,70 @@ struct Client {
     expires = num(d, "expired_at");
     hasPlan = true;
   }
-  void refresh() {
+  struct Subscription {
+    Json metadata;
+    Response body;
+    string gateway;
+  };
+  unsigned long refreshRevision = 0;
+private:
+  // A restored session can fetch using a token alone. The download worker
+  // must never own the instance lock, core, password or live UI state.
+  struct DownloadOnly {};
+  explicit Client(DownloadOnly) {}
+  Subscription downloadSubscription() {
+    auto get = [&] { return account("/api/v1/user/getSubscribe"); };
+    Json j;
     try {
-      auto get = [&] { return account("/api/v1/user/getSubscribe"); };
-      Json j;
-      try {
-        j = get();
-      } catch (HttpError &e) {
-        if (e.status != 401 || password.empty())
-          throw;
-        login(email, password);
-        j = get();
-      }
-      auto d = field(j.get(), "data");
-      string url = val(d, "subscribe_url");
-      if (url.empty())
-        throw Error("账号暂无可用订阅");
-      if (!trusted(url))
-        throw Error("订阅需要 HTTPS 域名");
-      Response r;
-      try {
-        r = send(url, "GET", "", "", ua);
-      } catch (const HttpError &e) {
-        if (e.status == 567 || e.status == 403)
-          throw Error("订阅地址拒绝访问（HTTP " + to_string(e.status) +
-                      "），请联系服务商确认订阅权限和地址");
-        if (e.status == 401)
-          throw Error("订阅地址授权失效，请刷新订阅或联系服务商");
+      j = get();
+    } catch (HttpError &e) {
+      if (e.status != 401 || password.empty())
         throw;
-      }
-      if (r.data.empty() || r.data.size() > r.limit)
-        throw InvalidProfile("订阅为空或超出大小限制");
+      login(email, password);
+      j = get();
+    }
+    auto d = field(j.get(), "data");
+    string url = val(d, "subscribe_url");
+    if (url.empty())
+      throw Error("账号暂无可用订阅");
+    if (!trusted(url))
+      throw Error("订阅需要 HTTPS 域名");
+    Response r;
+    try {
+      r = send(url, "GET", "", "", ua);
+    } catch (const HttpError &e) {
+      if (e.status == 567 || e.status == 403)
+        throw Error("订阅地址拒绝访问（HTTP " + to_string(e.status) +
+                    "），请联系服务商确认订阅权限和地址");
+      if (e.status == 401)
+        throw Error("订阅地址授权失效，请刷新订阅或联系服务商");
+      throw;
+    }
+    if (r.data.empty() || r.data.size() > r.limit)
+      throw InvalidProfile("订阅为空或超出大小限制");
+    return {move(j), move(r), host};
+  }
+public:
+  future<Subscription> prefetchSubscription() {
+    if (jwt.empty() || !password.empty()) throw Error("仅支持已恢复的会话");
+    unique_ptr<Client> copy(new Client(DownloadOnly{}));
+    copy->jwt = jwt;
+    copy->host = host;
+    copy->cos = cos;
+    copy->ua = ua;
+    copy->preferred = preferred;
+    copy->custom = custom;
+    copy->bootstrap = move(bootstrap);
+    copy->send = send;
+    return async(launch::async, [copy = move(copy)] { return copy->downloadSubscription(); });
+  }
+  void refresh(future<Subscription> *pending = nullptr) {
+    ++refreshRevision;
+    try {
+      auto result = pending ? pending->get() : downloadSubscription();
+      auto d = field(result.metadata.get(), "data");
+      auto &r = result.body;
+      host = result.gateway;
       // Keep this unchanged until the server has confirmed subscription
       // metadata, the body passes validation and the core accepts a reload.
       auto oldPreferred = preferred;
@@ -1335,8 +1368,9 @@ struct Client {
       pid = 0;
       throw Error("无法创建内核进程");
     }
-    for (int i = 0; i < 60 && !quitting; i++) {
-      usleep(200000);
+    // Check fast local starts early, retaining the full slow-start allowance.
+    for (int i = 0; i < 64 && !quitting; i++) {
+      usleep(min(200000, 20000 << min(i, 4)));
       if (exited())
         break;
       try {
@@ -1350,6 +1384,7 @@ struct Client {
     throw Error("内核启动失败，请检查配置和权限");
   }
   void logout() {
+    ++refreshRevision;
     stop();
     quality = {};
     options.provider.clear();

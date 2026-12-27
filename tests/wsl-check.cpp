@@ -1,10 +1,108 @@
 #include "client.hpp"
+#include <poll.h>
+
+// Hold an authenticated HTTPS tunnel open while checking both the routing
+// decision and the Linux socket. Do not print endpoint names or credentials.
+void auditTunnel(Client &c, const Catalog &catalog, const string &group) {
+  auto node = c.groups.at(group).current;
+  auto host = catalog.matched.at(node);
+  istringstream id(catalog.endpoints.at(node));
+  string protocol, server, port;
+  getline(id, protocol, '\0');
+  getline(id, server, '\0');
+  getline(id, port, '\0');
+  if (protocol != "trojan" || server != host) throw Error("endpoint");
+  unique_ptr<CURL, decltype(&curl_easy_cleanup)> handle(curl_easy_init(), curl_easy_cleanup);
+  auto h = handle.get();
+  if (!h) throw Error("curl");
+  string proxy = "http://127.0.0.1:" + to_string(c.options.port);
+  curl_easy_setopt(h, CURLOPT_URL, "https://www.google.com/generate_204");
+  curl_easy_setopt(h, CURLOPT_PROXY, proxy.c_str());
+  curl_easy_setopt(h, CURLOPT_NOPROXY, "");
+  curl_easy_setopt(h, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
+  curl_easy_setopt(h, CURLOPT_TIMEOUT, 12L);
+  curl_easy_setopt(h, CURLOPT_CONNECT_ONLY, 1L);
+  if (curl_easy_perform(h) != CURLE_OK) throw Error("TLS");
+  long localPort = 0;
+  curl_easy_getinfo(h, CURLINFO_LOCAL_PORT, &localPort);
+  auto connections = c.api("/connections");
+  auto items = field(connections.get(), "connections");
+  bool routed = false;
+  string remote;
+  if (items && json_object_is_type(items, json_type_array))
+    for (size_t i = 0; i < json_object_array_length(items); ++i) {
+      auto item = json_object_array_get_idx(items, i);
+      auto meta = field(item, "metadata");
+      auto chain = field(item, "chains");
+      if (localPort && num(meta, "sourcePort") == localPort &&
+          val(meta, "host") == "www.google.com" && chain &&
+          json_object_is_type(chain, json_type_array) && json_object_array_length(chain) &&
+          str(json_object_array_get_idx(chain, 0)) == node) {
+        routed = true;
+        remote = val(meta, "remoteDestination");
+      }
+    }
+  if (!routed) throw Error("chain");
+  cout << "已核对 HTTPS 连接源端口和 Mihomo 实际节点" << endl;
+  // Mihomo can resolve the server via proxy-server-nameserver, independently
+  // from getent. Prefer the peer reported for this exact connection.
+  auto colon = remote.rfind(':');
+  auto peer = remote.substr(0, colon);
+  bool numeric = colon != string::npos && g_hostname_is_ip_address(peer.c_str());
+  if (numeric && remote.substr(colon + 1) != port) throw Error("remote port");
+  cout << "出站 IP 来源 " << (numeric ? "Mihomo 连接元数据" : "系统解析") << endl;
+  istringstream addresses(numeric ? peer + " peer\n" : command({"getent", "ahostsv4", host}));
+  string ip, rest;
+  bool verified = false;
+  while (addresses >> ip && getline(addresses, rest)) {
+    if (!g_hostname_is_ip_address(ip.c_str()) || ip.rfind("127.", 0) == 0) continue;
+    auto sockets = command({"ss", "-Hntp", "state", "established", "dst", ip + ":" + port});
+    if (sockets.find("pid=" + to_string(c.pid) + ",") == string::npos) continue;
+    auto route = command({"ip", "-4", "route", "get", ip});
+    auto device = route.find(" dev eth");
+    if (device == string::npos) continue;
+    cout << "Linux Mihomo 进程直连匹配入口 IP 和端口，出口 "
+         << route.substr(device + 5, route.find(' ', device + 5) - device - 5) << endl;
+    verified = true;
+    break;
+  }
+  if (!verified) {
+    auto sockets = command({"ss", "-Hntp", "state", "established", "dport", "=", ":" + port});
+    cout << "目标端口与内核 PID 一致 "
+         << (sockets.find("pid=" + to_string(c.pid) + ",") != string::npos) << endl;
+    throw Error("socket");
+  }
+  curl_socket_t fd = CURL_SOCKET_BAD;
+  curl_easy_getinfo(h, CURLINFO_ACTIVESOCKET, &fd);
+  string requestText = "GET /generate_204 HTTP/1.1\r\nHost: www.google.com\r\nConnection: close\r\n\r\n";
+  string response;
+  auto deadline = g_get_monotonic_time() + 10000000;
+  while (response.find("\r\n") == string::npos && response.size() < 4096) {
+    if (g_get_monotonic_time() >= deadline) throw Error("timeout");
+    size_t n = 0;
+    char buf[512];
+    bool reading = requestText.empty();
+    auto code = reading ? curl_easy_recv(h, buf, sizeof(buf), &n)
+                        : curl_easy_send(h, requestText.data(), requestText.size(), &n);
+    if (code == CURLE_AGAIN) {
+      pollfd wait{fd, short(reading ? POLLIN : POLLOUT), 0};
+      poll(&wait, 1, 200);
+      continue;
+    }
+    if (code != CURLE_OK || !n) throw Error("HTTP");
+    if (reading) response.append(buf, n);
+    else requestText.erase(0, n);
+  }
+  if (response.rfind("HTTP/1.1 204 ", 0) != 0) throw Error("status");
+  cout << "同一 TLS 连接 www.google.com 返回 HTTP 204" << endl;
+}
 
 int main(int argc, char **argv) {
   if (curl_global_init(CURL_GLOBAL_DEFAULT)) return 2;
   const bool offline = argc == 2 && string(argv[1]) == "--self-test";
   const bool cached = argc > 1 && string(argv[1]) == "--cached";
-  const bool bundled = argc > 1 && string(argv[argc - 1]) == "--trust-bundled";
+  const bool strict = argc == 4 && string(argv[3]) == "--strict";
+  const bool bundled = argc > 1 && string(argv[argc - 1 - strict]) == "--trust-bundled";
   const char *stage = "初始化";
   try {
     Client c;
@@ -21,6 +119,21 @@ int main(int argc, char **argv) {
       cout << "使用 WSL 本地缓存订阅，跳过账号登录" << endl;
       string source((istreambuf_iterator<char>(cin)), istreambuf_iterator<char>());
       if (source.empty()) throw Error("empty");
+      if (strict) {
+        Catalog initial;
+        runtimeYaml(source, c.options, c.secret, {}, &initial);
+        set<string> servers;
+        for (const auto &entry : initial.matched) servers.insert(entry.second);
+        // Pin host resolution only in this temporary test profile.
+        source += "\nhosts:\n";
+        for (const auto &server : servers) {
+          istringstream addresses(command({"getent", "ahostsv4", server}));
+          string ip;
+          if (!(addresses >> ip) || !g_hostname_is_ip_address(ip.c_str())) throw Error("DNS");
+          source += "  '" + server + "': '" + ip + "'\n";
+        }
+        cout << "临时测试配置固定 " << servers.size() << " 个入口的系统 DNS 结果" << endl;
+      }
       c.apply(c.options, source);
     } else {
       string email, password;
@@ -50,6 +163,10 @@ int main(int argc, char **argv) {
       if (catalog.matched.empty()) throw Error("no matches");
       c.connectProxy(false, false);
       if (!catalog.matched.count(c.groups.at("GLOBAL").current)) throw Error("unmatched");
+      if (strict) {
+        stage = "全局模式代理链核验";
+        auditTunnel(c, catalog, "GLOBAL");
+      }
     }
     // Sample distinct servers before trying other ports on the same server.
     vector<string> candidates, duplicates;
@@ -92,10 +209,25 @@ int main(int argc, char **argv) {
           auto group = c.routeGroup("rule", catalog.matched);
           auto selected = val(c.api("/proxies/" + escape(group)).get(), "now");
           if (!catalog.matched.count(selected)) throw Error("unmatched");
+          if (strict) {
+            stage = "规则模式代理链核验";
+            auditTunnel(c, catalog, group);
+          }
           auto rule = Client::checkNetwork(c.options.port);
           cout << "规则模式选线通过，Google " << (rule.first == "通过" ? "通过" : "失败")
                << "，Cloudflare " << (rule.second == "通过" ? "通过" : "失败") << endl;
           if (!Client::reachable(rule)) return 1;
+          if (cached && !strict) {
+            auto result = Client::checkExit(c.options.port, "https://www.google.com/generate_204");
+            cout << "订阅原有 DNS 下 www.google.com " << (result == "通过" ? "通过" : "失败") << endl;
+          }
+          if (strict) {
+            c.stop();
+            stage = "停止内核后的反向对照";
+            if (Client::checkExit(c.options.port, "https://www.google.com/generate_204") != "本地端口拒绝连接")
+              throw Error("unexpected fallback");
+            cout << "已停内核，测试端口拒绝连接，无直连回退" << endl;
+          }
         }
         return 0;
       }

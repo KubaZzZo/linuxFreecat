@@ -7,8 +7,8 @@ cd "$(dirname "$0")/.."
 unset FREECAT_ENDPOINT_SNAPSHOT http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
 export no_proxy='*' NO_PROXY='*'
 case "$*" in
-  ''|--self-test|--cached|--trust-bundled|'--cached --trust-bundled') ;;
-  *) echo "用法：bash scripts/test-wsl.sh [--cached] [--trust-bundled] 或 --self-test" >&2; exit 2 ;;
+  ''|--self-test|--cached|--trust-bundled|'--cached --trust-bundled'|'--cached --trust-bundled --strict') ;;
+  *) echo "用法：bash scripts/test-wsl.sh [--cached] [--trust-bundled] 或 --cached --trust-bundled --strict 或 --self-test" >&2; exit 2 ;;
 esac
 if (( EUID == 0 )); then echo "请以普通 WSL 用户运行"; exit 2; fi
 work=$(mktemp -d /tmp/freecat-test.XXXXXXXX)
