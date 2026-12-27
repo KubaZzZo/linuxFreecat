@@ -3,7 +3,8 @@
 
 // Hold an authenticated HTTPS tunnel open while checking both the routing
 // decision and the Linux socket. Do not print endpoint names or credentials.
-void auditTunnel(Client &c, const Catalog &catalog, const string &group) {
+void auditTunnel(Client &c, const Catalog &catalog, const string &group,
+                 const map<string,string> &pinned) {
   auto node = c.groups.at(group).current;
   auto host = catalog.matched.at(node);
   istringstream id(catalog.endpoints.at(node));
@@ -28,7 +29,6 @@ void auditTunnel(Client &c, const Catalog &catalog, const string &group) {
   auto connections = c.api("/connections");
   auto items = field(connections.get(), "connections");
   bool routed = false;
-  string remote;
   if (items && json_object_is_type(items, json_type_array))
     for (size_t i = 0; i < json_object_array_length(items); ++i) {
       auto item = json_object_array_get_idx(items, i);
@@ -39,39 +39,19 @@ void auditTunnel(Client &c, const Catalog &catalog, const string &group) {
           json_object_is_type(chain, json_type_array) && json_object_array_length(chain) &&
           str(json_object_array_get_idx(chain, 0)) == node) {
         routed = true;
-        remote = val(meta, "remoteDestination");
       }
     }
   if (!routed) throw Error("chain");
   cout << "已核对 HTTPS 连接源端口和 Mihomo 实际节点" << endl;
-  // Mihomo can resolve the server via proxy-server-nameserver, independently
-  // from getent. Prefer the peer reported for this exact connection.
-  auto colon = remote.rfind(':');
-  auto peer = remote.substr(0, colon);
-  bool numeric = colon != string::npos && g_hostname_is_ip_address(peer.c_str());
-  if (numeric && remote.substr(colon + 1) != port) throw Error("remote port");
-  cout << "出站 IP 来源 " << (numeric ? "Mihomo 连接元数据" : "系统解析") << endl;
-  istringstream addresses(numeric ? peer + " peer\n" : command({"getent", "ahostsv4", host}));
-  string ip, rest;
-  bool verified = false;
-  while (addresses >> ip && getline(addresses, rest)) {
-    if (!g_hostname_is_ip_address(ip.c_str()) || ip.rfind("127.", 0) == 0) continue;
-    auto sockets = command({"ss", "-Hntp", "state", "established", "dst", ip + ":" + port});
-    if (sockets.find("pid=" + to_string(c.pid) + ",") == string::npos) continue;
-    auto route = command({"ip", "-4", "route", "get", ip});
-    auto device = route.find(" dev eth");
-    if (device == string::npos) continue;
-    cout << "Linux Mihomo 进程直连匹配入口 IP 和端口，出口 "
-         << route.substr(device + 5, route.find(' ', device + 5) - device - 5) << endl;
-    verified = true;
-    break;
-  }
-  if (!verified) {
-    auto sockets = command({"ss", "-Hntp", "state", "established", "dport", "=", ":" + port});
-    cout << "目标端口与内核 PID 一致 "
-         << (sockets.find("pid=" + to_string(c.pid) + ",") != string::npos) << endl;
-    throw Error("socket");
-  }
+  // Compare against the exact address pinned before startup, not a second DNS lookup.
+  auto ip = pinned.at(host);
+  auto sockets = command({"ss", "-Hntp", "state", "established", "dst", ip + ":" + port});
+  if (sockets.find("pid=" + to_string(c.pid) + ",") == string::npos) throw Error("socket");
+  auto route = command({"ip", "-4", "route", "get", ip});
+  auto device = route.find(" dev eth");
+  if (device == string::npos) throw Error("route");
+  cout << "Linux Mihomo 进程直连匹配入口 IP 和端口，出口 "
+       << route.substr(device + 5, route.find(' ', device + 5) - device - 5) << endl;
   curl_socket_t fd = CURL_SOCKET_BAD;
   curl_easy_getinfo(h, CURLINFO_ACTIVESOCKET, &fd);
   string requestText = "GET /generate_204 HTTP/1.1\r\nHost: www.google.com\r\nConnection: close\r\n\r\n";
@@ -101,11 +81,24 @@ int main(int argc, char **argv) {
   if (curl_global_init(CURL_GLOBAL_DEFAULT)) return 2;
   const bool offline = argc == 2 && string(argv[1]) == "--self-test";
   const bool cached = argc > 1 && string(argv[1]) == "--cached";
+  const bool session = argc > 1 && string(argv[1]) == "--session";
   const bool strict = argc == 4 && string(argv[3]) == "--strict";
   const bool bundled = argc > 1 && string(argv[argc - 1 - strict]) == "--trust-bundled";
   const char *stage = "初始化";
   try {
     Client c;
+    map<string,string> pinned;
+    if (argc == 2 && string(argv[1]) == "--resume-verified") {
+      stage = "独立进程恢复已验证线路";
+      if (!c.resumedRoute || c.options.port != 17890) throw Error("cache");
+      auto source = c.routeSource();
+      c.connectProxy(false, false);
+      if (c.routeSource() != source ||
+          Client::checkExit(c.options.port, "https://www.google.com/generate_204") != "通过")
+        throw Error("recheck");
+      cout << "新进程恢复入口缓存并复测通过，www.google.com 返回 204" << endl;
+      return 0;
+    }
     c.options.mode = "global";
     c.options.port = 17890;
     // Keep the original-subscription control independent of the desktop default.
@@ -114,22 +107,42 @@ int main(int argc, char **argv) {
     if (offline) {
       // Local placeholder only. No requests to the account service or exit sites.
       c.apply(c.options, "proxies:\n  - {name: local-test, type: socks5, server: 127.0.0.1, port: 1}\nrules: ['MATCH,DIRECT']\n");
-    } else if (cached) {
+    } else if (cached || session) {
       stage = "读取和校验缓存订阅";
-      cout << "使用 WSL 本地缓存订阅，跳过账号登录" << endl;
       string source((istreambuf_iterator<char>(cin)), istreambuf_iterator<char>());
       if (source.empty()) throw Error("empty");
+      if (session) {
+        stage = "通过已有会话获取实时订阅";
+        c.jwt = val(parse(source).get(), "jwt");
+        if (c.jwt.empty()) throw Error("missing token");
+        source = c.prefetchSubscription().get().body.data;
+        cout << "已通过 WSL 登录会话下载实时订阅" << endl;
+      } else {
+        cout << "使用 WSL 本地缓存订阅，跳过账号登录" << endl;
+      }
       if (strict) {
         Catalog initial;
         runtimeYaml(source, c.options, c.secret, {}, &initial);
         set<string> servers;
         for (const auto &entry : initial.matched) servers.insert(entry.second);
+        auto backup = c.options;
+        backup.preferOriginal = false;
+        runtimeYaml(source, backup, c.secret, {}, &initial);
+        for (const auto &entry : initial.matched) servers.insert(entry.second);
+        if (!c.fallbackFile.empty()) {
+          runtimeYaml(source, c.fileFallback(backup), c.secret, {}, &initial);
+          for (const auto &entry : initial.matched) servers.insert(entry.second);
+        }
         // Pin host resolution only in this temporary test profile.
         source += "\nhosts:\n";
         for (const auto &server : servers) {
+          if (server.empty() || server[0] == '-' || server.size() > 253 ||
+              server.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-") != string::npos)
+            throw Error("host");
           istringstream addresses(command({"getent", "ahostsv4", server}));
           string ip;
           if (!(addresses >> ip) || !g_hostname_is_ip_address(ip.c_str())) throw Error("DNS");
+          pinned[server] = ip;
           source += "  '" + server + "': '" + ip + "'\n";
         }
         cout << "临时测试配置固定 " << servers.size() << " 个入口的系统 DNS 结果" << endl;
@@ -158,14 +171,17 @@ int main(int argc, char **argv) {
     Catalog catalog;
     runtimeYaml(readFile(c.raw), c.options, c.secret, {}, &catalog);
     if (bundled) {
-      stage = "内置入口自动选线";
+      stage = "原始入口优先选线";
       cout << "匹配节点数 " << catalog.matched.size() << endl;
       if (catalog.matched.empty()) throw Error("no matches");
       c.connectProxy(false, false);
+      runtimeYaml(readFile(c.raw), c.options, c.secret, {}, &catalog);
+      cout << "实际使用" << (c.options.preferOriginal ? "订阅原始入口" :
+          c.options.fallbackVersion.empty() ? "内置备用入口" : "指定 YAML 入口") << endl;
       if (!catalog.matched.count(c.groups.at("GLOBAL").current)) throw Error("unmatched");
       if (strict) {
         stage = "全局模式代理链核验";
-        auditTunnel(c, catalog, "GLOBAL");
+        auditTunnel(c, catalog, "GLOBAL", pinned);
       }
     }
     // Sample distinct servers before trying other ports on the same server.
@@ -206,12 +222,13 @@ int main(int argc, char **argv) {
           stage = "规则模式自动选线";
           c.changeMode("rule");
           c.connectProxy(false, false);
+          runtimeYaml(readFile(c.raw), c.options, c.secret, {}, &catalog);
           auto group = c.routeGroup("rule", catalog.matched);
           auto selected = val(c.api("/proxies/" + escape(group)).get(), "now");
           if (!catalog.matched.count(selected)) throw Error("unmatched");
           if (strict) {
             stage = "规则模式代理链核验";
-            auditTunnel(c, catalog, group);
+            auditTunnel(c, catalog, group, pinned);
           }
           auto rule = Client::checkNetwork(c.options.port);
           cout << "规则模式选线通过，Google " << (rule.first == "通过" ? "通过" : "失败")

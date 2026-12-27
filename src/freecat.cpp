@@ -987,7 +987,9 @@ struct Window {
     gtk_button_set_label(GTK_BUTTON(autoRoute), c.externalSnapshot ? "外部快照" :
                          c.automatic() ? "关闭自动选线" : "启用自动选线");
     auto retry = c.automatic() && c.pid
-        ? "重新优选（匹配 " + to_string(c.matched.size()) + "）" : "重新优选";
+        ? string("重新优选（") + (c.resumedRoute ? "缓存 " : c.options.preferOriginal ? "原始 " :
+                                c.options.fallbackVersion.empty() ? "内置 " : "文件 ") +
+          to_string(c.matched.size()) + "）" : "重新优选";
     gtk_button_set_label(GTK_BUTTON(retryRoute), retry.c_str());
     gtk_widget_set_sensitive(autoRoute, !c.externalSnapshot && c.relayGroup.empty());
     gtk_widget_set_sensitive(retryRoute, c.automatic() && c.pid && !c.matched.empty() &&
@@ -1970,7 +1972,7 @@ struct Window {
     gtk_widget_set_tooltip_text(
         diagnose,
         "检查网关、订阅和内核，并通过混合端口访问 Google 与 Cloudflare");
-    r = row(c, "自动选线", "默认使用内置入口，连续两次失败自动换线");
+    r = row(c, "自动选线", "优先使用订阅入口，近期可用的线路会重新验证");
     retryRoute = button(r, "重新优选", [this] {
       if (job.valid()) return;
       if (testing.valid()) {
@@ -1988,7 +1990,7 @@ struct Window {
         auto dlg = gtk_message_dialog_new(GTK_WINDOW(win), GTK_DIALOG_MODAL,
             GTK_MESSAGE_WARNING, GTK_BUTTONS_NONE, "信任内置的自由猫 3.1.0 入口清单？");
         gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dlg), "%s",
-            "启用后，匹配的 Trojan 节点将使用清单中的域名，并向这些入口发送认证信息。"
+            "订阅入口测速失败时，匹配的 Trojan 节点将使用清单中的域名，并向这些入口发送认证信息。"
             "订阅可能关闭证书校验。请仅在信任入口来源时启用。\n\n"
             "连接后每分钟检测节点。内核异常退出时自动重连，可在概览或托盘取消。"
             "此选择会保存。关闭后恢复原订阅入口。");

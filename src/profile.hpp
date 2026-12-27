@@ -10,6 +10,8 @@ struct Options {
   string mode = "rule";
   bool tun = false, lan = false;
   shared_ptr<const TrojanHosts> trojanHosts;
+  bool preferOriginal = false;
+  string fallbackVersion; // Digest of an explicitly supplied fallback YAML.
   string provider;
   Network net;
 };
@@ -198,6 +200,10 @@ string ProfileYaml::render(const Options &o, const string &secret, const string 
           stoi(port) < 1 || stoi(port) > 65535)
         throw Error("节点端口无效");
       if (type == "trojan" && (snapshot || o.trojanHosts)) {
+        if (!snapshot && o.preferOriginal) {
+          catalog.matched.emplace(name, text(f["server"]));
+          return;
+        }
         auto udp = text(f["udp"]), skip = text(f["skip-cert-verify"]);
         if (text(f["sni"]).empty() || (udp != "true" && udp != "false") ||
             (skip != "true" && skip != "false"))

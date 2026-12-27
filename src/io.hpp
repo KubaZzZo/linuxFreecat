@@ -279,7 +279,7 @@ Response request(string url, string method = "GET", string body = "",
   curl_easy_setopt(h, CURLOPT_CUSTOMREQUEST, method.c_str());
   auto rc = deadline ? performUntil(h, *deadline) : curl_easy_perform(h);
   // Only retry idempotent reads interrupted before an HTTP response.
-  if (method == "GET" && !controller && !quitting && r.data.empty() &&
+  if (method == "GET" && !controller && !deadline && !quitting && r.data.empty() &&
       rc == CURLE_SSL_CONNECT_ERROR) {
     this_thread::sleep_for(300ms);
     curl_easy_setopt(h, CURLOPT_FRESH_CONNECT, 1L);

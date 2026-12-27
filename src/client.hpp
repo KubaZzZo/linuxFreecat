@@ -6,6 +6,7 @@
 #include "quality.hpp"
 #include "connections.hpp"
 #include "endpoints.hpp"
+#include "subscription.hpp"
 #include <arpa/inet.h>
 #include <linux/capability.h>
 
@@ -27,6 +28,65 @@ struct Client {
   time_t due = 0;
   Options options;
   bool externalSnapshot = false;
+  fs::path verifiedPath = data / "verified-route.json";
+  fs::path fallbackFile;
+  bool resumedRoute = false;
+  string routeScope(const string &body) const {
+    if (body.empty()) return {};
+    return sha(sha(email) + sha(body) + endpointVersion());
+  }
+  string routeSource() const {
+    if (options.preferOriginal) return "original";
+    return options.fallbackVersion.empty() ? "bundled" : options.fallbackVersion;
+  }
+  void rememberRoute(const string &name) {
+    if (!automatic() || !matched.count(name) || !memberIds.count(name)) return;
+    try {
+      auto now = time(nullptr);
+      auto scope = routeScope(readFile(raw));
+      if (scope.empty()) return;
+      auto old = subscription::VerifiedRoute::load(verifiedPath);
+      // A warm start must not postpone the next original-source trial.
+      auto checked = resumedRoute && old.valid(scope, now) ? old.checked : now;
+      subscription::VerifiedRoute{scope, memberIds.at(name), routeSource(), checked}.write(verifiedPath);
+    } catch (const exception &) { selectionWarning = "已选线，但未能保存入口缓存"; }
+  }
+  Options fileFallback(Options next) const {
+    if (!fs::is_regular_file(fallbackFile) || fs::file_size(fallbackFile) > (8 << 20))
+      throw Error("备用 YAML 不可用或超过 8 MiB");
+    auto bytes = readFile(fallbackFile);
+    next.trojanHosts = snapshotHosts(bytes);
+    next.fallbackVersion = sha(bytes);
+    next.preferOriginal = false;
+    return next;
+  }
+  void restoreVerifiedRoute() {
+    if (!automatic()) return;
+    auto previous = subscription::VerifiedRoute::load(verifiedPath);
+    if (!previous.checked) return;
+    try {
+      auto bytes = readFile(raw);
+      if (!previous.valid(routeScope(bytes), time(nullptr))) return;
+      auto candidate = options;
+      if (previous.source == "bundled") {
+        if (!fallbackFile.empty()) return;
+        candidate.preferOriginal = false;
+      } else if (previous.source != "original") {
+        if (fallbackFile.empty()) return;
+        candidate = fileFallback(candidate);
+        if (previous.source != candidate.fallbackVersion) return;
+      }
+      Catalog catalog;
+      runtimeYaml(bytes, candidate, secret, {}, &catalog);
+      for (auto &[name, endpoint] : catalog.endpoints) {
+        if (catalog.matched.count(name) && sha(name + '\0' + endpoint) == previous.member) {
+          options = move(candidate);
+          resumedRoute = true;
+          return;
+        }
+      }
+    } catch (const exception &) {} // The ordinary startup path validates the profile.
+  }
   map<string, string> matched;
   // Keep search progress across core restarts, separately for rule and GLOBAL.
   array<size_t, 2> routeAttempts{};
@@ -93,6 +153,8 @@ struct Client {
   }
   int lockfd = -1;
   Client() {
+    if (auto path = g_getenv("FREECAT_FALLBACK_YAML"); path && *path)
+      fallbackFile = path;
     if (auto path = g_getenv("FREECAT_ENDPOINT_SNAPSHOT"); path && *path) {
       if (!fs::is_regular_file(path) || fs::file_size(path) > (8 << 20))
         throw Error("节点快照文件不可用或超过 8 MiB");
@@ -176,9 +238,12 @@ struct Client {
     }
     // A stored empty version means disabled. Never silently accept a changed list.
     if (!externalSnapshot && (!field(j, "trusted_endpoint_version") ||
-                              val(j, "trusted_endpoint_version") == endpointVersion()))
+                              val(j, "trusted_endpoint_version") == endpointVersion())) {
       options.trojanHosts = snapshotHosts(bundledEndpoints);
+      options.preferOriginal = true;
+    }
     preferred = val(j, "last_gateway");
+    restoreVerifiedRoute();
     interval = clamp<int64_t>(num(j, "component_update_days"), 0, 365);
     persist();
   }
@@ -306,8 +371,10 @@ struct Client {
     vector<string> list;
     for (size_t i = 0; i < json_object_array_length(hosts); i++)
       list.push_back(str(json_object_array_get_idx(hosts, i)));
-    if (!probe(list, failed))
-      throw Error("未找到可用网关");
+    host = subscription::discover(move(list), preferred, failed, lastLoginFailure,
+      [](const string &url, const atomic<gint64> &deadline) {
+        return request(url, "GET", "", "", false, "FlClash", 0, false, &deadline);
+      });
   }
   static bool temporary(CURLcode code) {
     return code == CURLE_COULDNT_RESOLVE_HOST ||
@@ -539,7 +606,47 @@ struct Client {
     }
     return "TUN 需要 cap_net_admin，请参考安装说明";
   }
-  void apply(Options next, string source = "") {
+  struct NoRoute : Error { using Error::Error; };
+  void tryFallback(Options next, const string &source) {
+    if (quitting || !pid || externalSnapshot || !next.trojanHosts)
+      throw NoRoute("无法继续尝试备用入口");
+    if (!fallbackFile.empty()) {
+      optional<Options> file;
+      try {
+        file = fileFallback(next);
+      } catch (const exception &) {
+        selectionWarning = "备用 YAML 无法读取或校验失败，尝试内置入口";
+      }
+      if (file && file->fallbackVersion != next.fallbackVersion) {
+        try {
+          applyOnce(*file, source, true);
+          return;
+        } catch (const NoRoute &) {
+          if (quitting || !pid) throw;
+        } catch (const InvalidProfile &) {
+          if (quitting || !pid) throw;
+        }
+      }
+    }
+    next.preferOriginal = false;
+    if (!next.fallbackVersion.empty()) next.trojanHosts = snapshotHosts(bundledEndpoints);
+    next.fallbackVersion.clear();
+    applyOnce(next, source, true);
+  }
+  void apply(Options next, const string &source = "") {
+    if (!source.empty() && next.trojanHosts && !externalSnapshot) {
+      next.preferOriginal = true;
+      if (!next.fallbackVersion.empty()) next.trojanHosts = snapshotHosts(bundledEndpoints);
+      next.fallbackVersion.clear();
+    }
+    try {
+      applyOnce(next, source, false);
+    } catch (const NoRoute &) {
+      if (quitting || !next.preferOriginal) throw;
+      tryFallback(next, source);
+    }
+  }
+  void applyOnce(Options next, string source, bool requireSelection) {
     if (!relayGroup.empty() && (next.tun || next.lan || next.port == 7892))
       throw Error("请先关闭临时 Windows 转发");
     bool update = !source.empty();
@@ -549,6 +656,8 @@ struct Client {
     Catalog catalog;
     try {
       yaml = runtimeYaml(source, next, secret, {}, &catalog);
+      if (requireSelection && catalog.matched.empty())
+        throw Error("原始入口测速未通过，没有可匹配的备用入口");
       if (!externalSnapshot && next.trojanHosts && !automatic() && catalog.matched.empty())
         throw Error("没有匹配的 Trojan 节点，已保留原订阅入口");
     } catch (const Error &e) {
@@ -575,7 +684,7 @@ struct Client {
     auto reload = [&](const string &payload) {
       api("/configs?force=true", "PUT", object({{"payload", payload}}));
     };
-    bool attempted = false;
+    bool attempted = false, verified = false;
     try {
       if (update) save(staged, source);
       for (auto file : {raw, run}) {
@@ -588,9 +697,11 @@ struct Client {
         reload(yaml);
         verifyLoaded(next, catalog);
         if (!externalSnapshot && next.trojanHosts && !catalog.matched.empty() && relayGroup.empty() &&
-            (!automatic() || (update && (desktop.active || next.tun)) ||
-             (next.tun && !previous.tun)))
-          pickRoute(next.mode, catalog.matched, false, true);
+            (requireSelection || !automatic() || (update && (desktop.active || next.tun)) ||
+             (next.tun && !previous.tun))) {
+          pickRoute(next.mode, catalog.matched, false, true, false, next.preferOriginal);
+          verified = next.mode != "direct";
+        }
       }
       save(marker, "pending");
       fs::rename(tmp, run);
@@ -620,6 +731,8 @@ struct Client {
       throw;
     }
     matched = move(catalog.matched);
+    if (update || requireSelection) resumedRoute = false;
+    if (verified) rememberRoute(groups.at(routeGroup(next.mode, matched)).current);
     relayGroup.clear();
     preRelayNode.clear();
     if (desktop.active)
@@ -697,11 +810,7 @@ struct Client {
     expires = num(d, "expired_at");
     hasPlan = true;
   }
-  struct Subscription {
-    Json metadata;
-    Response body;
-    string gateway;
-  };
+  using Subscription = subscription::Download;
   unsigned long refreshRevision = 0;
 private:
   // A restored session can fetch using a token alone. The download worker
@@ -719,23 +828,7 @@ private:
       login(email, password);
       j = get();
     }
-    auto d = field(j.get(), "data");
-    string url = val(d, "subscribe_url");
-    if (url.empty())
-      throw Error("账号暂无可用订阅");
-    if (!trusted(url))
-      throw Error("订阅需要 HTTPS 域名");
-    Response r;
-    try {
-      r = send(url, "GET", "", "", ua);
-    } catch (const HttpError &e) {
-      if (e.status == 567 || e.status == 403)
-        throw Error("订阅地址拒绝访问（HTTP " + to_string(e.status) +
-                    "），请联系服务商确认订阅权限和地址");
-      if (e.status == 401)
-        throw Error("订阅地址授权失效，请刷新订阅或联系服务商");
-      throw;
-    }
+    auto r = subscription::fetch(field(j.get(), "data"), ua, send);
     if (r.data.empty() || r.data.size() > r.limit)
       throw InvalidProfile("订阅为空或超出大小限制");
     return {move(j), move(r), host};
@@ -766,7 +859,17 @@ public:
       auto oldPreferred = preferred;
       preferred = host;
       try {
-        apply(options, r.data);
+        // Skip a reload only when both disk copies match the running profile.
+        if (pid && relayGroup.empty() && !externalSnapshot && fallbackFile.empty() &&
+            (!automatic() || options.preferOriginal ||
+             subscription::VerifiedRoute::load(verifiedPath).valid(routeScope(r.data), time(nullptr))) &&
+            readFile(raw) == r.data &&
+            readFile(run) == runtimeYaml(r.data, options, secret)) {
+          api("/version");
+          persist();
+        } else {
+          apply(options, r.data);
+        }
       } catch (...) {
         preferred = oldPreferred;
         throw;
@@ -867,6 +970,8 @@ public:
     if (!relayGroup.empty()) throw Error("请先恢复订阅线路");
     auto next = options;
     next.trojanHosts = enabled ? snapshotHosts(bundledEndpoints) : nullptr;
+    next.preferOriginal = enabled;
+    next.fallbackVersion.clear();
     if (pid) {
       apply(next);
     } else {
@@ -876,6 +981,8 @@ public:
       catch (...) { options = previous; throw; }
     }
     routeAttempts = {};
+    resumedRoute = false;
+    if (!enabled) fs::remove(verifiedPath);
   }
   struct Measurements : map<string, int> {
     using map<string, int>::map;
@@ -914,9 +1021,13 @@ public:
       // slot intact so its candidate still gets a turn on the other URL.
       if (results.count(names.front())) names.front() = names.back();
     }
+    // Subscription hosts are not bounded by the bundled list. Rotate batches.
+    vector<string> order;
+    for (const auto &bucket : buckets) order.push_back(bucket.first);
     for (int round = 0; round < 2 && !quitting; ++round) {
       map<string, future<int>> jobs;
-      for (auto &[host, names] : buckets) {
+      for (size_t i = 0; i < min<size_t>(8, order.size()); ++i) {
+        auto &names = buckets.at(order[(attempt * 8 + i) % order.size()]);
         const auto &name = names[round % names.size()];
         if (!round && results.count(name)) continue;
         jobs.emplace(name, async(launch::async, probe, name, round));
@@ -940,7 +1051,7 @@ public:
       }
       if (!best.empty() && !quitting) return best;
     }
-    throw Error("本轮测速未通过，重试将轮换候选节点");
+    throw NoRoute("本轮测速未通过，重试将轮换候选节点");
   }
   string routeGroup(const string &mode, const map<string, string> &hosts) const {
     string target;
@@ -957,11 +1068,11 @@ public:
     return routeRequest(key, name, round, nullptr, net);
   }
   static int routeRequest(const string &key, const string &name, int round,
-                          atomic<gint64> *deadline, const Network &net) {
+                          atomic<gint64> *deadline, const Network &net, int timeout = 4500) {
       auto url = net.url(round);
       try {
         auto path = "/proxies/" + escape(name) +
-                    "/delay?timeout=4500&expected=204&url=" + escape(url);
+                    "/delay?timeout=" + to_string(timeout) + "&expected=204&url=" + escape(url);
         auto j = parse(request(local + path, "GET", "", "Authorization: Bearer " + key,
                                false, "FlClash", 0, false, deadline).data);
         auto delay = num(j.get(), "delay");
@@ -979,15 +1090,15 @@ public:
       }
       return 0;
   }
-  static Probe routeProbe(const string &key, Network net = {}) {
+  static Probe routeProbe(const string &key, Network net = {}, int timeout = 4500) {
     auto deadline = make_shared<atomic<gint64>>(G_MAXINT64);
-    return [key, deadline, net](const string &name, int round) {
-      return routeRequest(key, name, round, deadline.get(), net);
+    return [key, deadline, net, timeout](const string &name, int round) {
+      return routeRequest(key, name, round, deadline.get(), net, timeout);
     };
   }
   void pickRoute(const string &mode, const map<string, string> &hosts, bool force = false,
-                 bool staging = false, bool recovery = false) {
-    selectRoute(mode, hosts, force, routeProbe(secret, options.net), staging, recovery);
+                 bool staging = false, bool recovery = false, bool original = false) {
+    selectRoute(mode, hosts, force, routeProbe(secret, options.net, original ? 1800 : 4500), staging, recovery);
   }
   void selectRoute(const string &mode, const map<string, string> &hosts,
                    bool force, const Probe &probe, bool staging = false, bool recovery = false) {
@@ -1006,12 +1117,24 @@ public:
     }
     recordDelays(results);
     select(target, best, false, staging);
+    if (!staging) rememberRoute(best);
     if (force) ++attempt;
     else attempt = 0;
   }
   void autoPick(bool force = false, bool recovery = false) {
-    if (pid && automatic() && !matched.empty())
-      pickRoute(options.mode, matched, force, false, recovery);
+    if (!pid || !automatic() || matched.empty() || options.mode == "direct" || !relayGroup.empty()) return;
+    try {
+      pickRoute(options.mode, matched, force, false, recovery, options.preferOriginal);
+    } catch (const NoRoute &) {
+      if (quitting) throw;
+      if (options.preferOriginal || !options.fallbackVersion.empty()) {
+        tryFallback(options, {});
+      } else {
+        auto original = options;
+        original.preferOriginal = true;
+        applyOnce(original, {}, true);
+      }
+    }
   }
   bool watchEnabled() const {
     return pid && !jwt.empty() && automatic() && !matched.empty() && relayGroup.empty() &&
@@ -1038,8 +1161,17 @@ public:
     auto patch = [&](const string &value) {
       api("/configs", "PATCH", object({{"mode", value}}));
     };
-    if (pid && automatic() && !matched.empty() && (desktop.active || options.tun))
-      pickRoute(mode, matched);
+    if (pid && automatic() && !matched.empty() && (desktop.active || options.tun)) {
+      try {
+        pickRoute(mode, matched, false, false, false, options.preferOriginal);
+      } catch (const NoRoute &) {
+        if (quitting || (!options.preferOriginal && options.fallbackVersion.empty())) throw;
+        auto fallback = options;
+        fallback.mode = mode;
+        tryFallback(fallback, {});
+        return;
+      }
+    }
     if (pid)
       patch(mode);
     options.mode = mode;
@@ -1386,10 +1518,17 @@ public:
   void logout() {
     ++refreshRevision;
     stop();
+    resumedRoute = false;
+    if (automatic()) {
+      options.preferOriginal = true;
+      options.fallbackVersion.clear();
+      options.trojanHosts = snapshotHosts(bundledEndpoints);
+    }
     quality = {};
     options.provider.clear();
     for (auto f : {raw, run, data / "raw_sub.yaml.previous", data / "runtime_config.yaml.previous",
-                   data / "candidate.raw", data / "candidate.yaml", cfg / "auth.json"})
+                   data / "candidate.raw", data / "candidate.yaml", cfg / "auth.json",
+                   verifiedPath, fs::path(verifiedPath.string() + ".new")})
       fs::remove(f);
     jwt.clear();
     password.clear();

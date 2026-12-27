@@ -7,8 +7,8 @@ cd "$(dirname "$0")/.."
 unset FREECAT_ENDPOINT_SNAPSHOT http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
 export no_proxy='*' NO_PROXY='*'
 case "$*" in
-  ''|--self-test|--cached|--trust-bundled|'--cached --trust-bundled'|'--cached --trust-bundled --strict') ;;
-  *) echo "用法：bash scripts/test-wsl.sh [--cached] [--trust-bundled] 或 --cached --trust-bundled --strict 或 --self-test" >&2; exit 2 ;;
+  ''|--self-test|--cached|--trust-bundled|'--cached --trust-bundled'|'--cached --trust-bundled --strict'|'--session --trust-bundled --strict') ;;
+  *) echo "用法：bash scripts/test-wsl.sh [--cached] [--trust-bundled] 或 (--session|--cached) --trust-bundled --strict 或 --self-test" >&2; exit 2 ;;
 esac
 if (( EUID == 0 )); then echo "请以普通 WSL 用户运行"; exit 2; fi
 work=$(mktemp -d /tmp/freecat-test.XXXXXXXX)
@@ -28,6 +28,7 @@ wsl-check:
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/wsl-check.cpp $(LDLIBS) -o $(OUT)
 MAKE
 cache=${XDG_DATA_HOME:-$HOME/.local/share}/freecat-linux
+auth=${XDG_CONFIG_HOME:-$HOME/.config}/freecat-linux/auth.json
 export HOME="$work" XDG_CONFIG_HOME="$work/config" XDG_DATA_HOME="$work/data"
 data="$XDG_DATA_HOME/freecat-linux"
 mkdir -p "$data"
@@ -38,9 +39,12 @@ cd "$work"
 if [[ ${1:-} == --self-test ]]; then
   [[ -x $data/mihomo ]] || command -v mihomo >/dev/null || { echo "离线自检需要本地 Mihomo"; exit 2; }
   ./check --self-test
-elif [[ ${1:-} == --cached ]]; then
-  [[ -s "$cache/raw_sub.yaml" ]] || { echo "没有缓存订阅"; exit 2; }
-  ./check "$@" < "$cache/raw_sub.yaml"
+elif [[ ${1:-} == --cached || ${1:-} == --session ]]; then
+  input="$cache/raw_sub.yaml"
+  if [[ $1 == --session ]]; then input="$auth"; fi
+  [[ -s "$input" ]] || { echo "缺少缓存订阅或登录会话"; exit 2; }
+  ./check "$@" < "$input"
+  if [[ ${3:-} == --strict ]]; then ./check --resume-verified; fi
 else
   IFS= read -r -p '自由猫邮箱：' account </dev/tty
   IFS= read -rs -p '自由猫密码（不显示）：' password </dev/tty

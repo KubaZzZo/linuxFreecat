@@ -125,6 +125,34 @@ external-controller: 0.0.0.0:4444
          "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
   int attempts = 0;
   {
+    atomic<int> calls{0};
+    promise<void> started;
+    auto ready = started.get_future().share();
+    auto found = subscription::discover(
+        {"https://a.invalid", "https://b.invalid/", "https://b.invalid",
+         "https://failed.invalid", "http://untrusted.invalid"},
+        "https://b.invalid", "https://failed.invalid", "",
+        [&](string url, const atomic<gint64> &) {
+          ++calls;
+          if (url == "https://b.invalid/api/v1/guest/comm/config")
+            assert(ready.wait_for(2s) == future_status::ready);
+          else {
+            assert(url == "https://a.invalid/api/v1/guest/comm/config");
+            started.set_value();
+          }
+          return Response{R"({"data":{}})"};
+        });
+    assert(found == "https://b.invalid" && calls == 2);
+    try {
+      subscription::discover({"https://deny.invalid", "https://ok.invalid"}, "", "", "",
+        [](string url, const atomic<gint64> &) {
+          if (url.find("deny") != string::npos) throw HttpError(403);
+          return Response{R"({"data":{}})"};
+        });
+      assert(false);
+    } catch (const HttpError &e) { assert(e.status == 403); }
+  }
+  {
     assert(snapshotHosts(bundledEndpoints)->size() == 121);
     for (auto label : {"剩余", "到期", "网址", "提示"})
       assert(string(bundledEndpoints).find(label) == string::npos);
@@ -133,6 +161,22 @@ external-controller: 0.0.0.0:4444
     map<string, string> hosts{{"a","one"}, {"b","one"}, {"c","two"}, {"d","two"}};
     Client::Measurements result;
     auto healthy = [](const string &name, int) { return name == "a" ? 98 : 35; };
+    {
+      Group many;
+      map<string,string> separate;
+      for (int i = 0; i < 10; ++i) {
+        auto n = to_string(i);
+        many.names.push_back(n);
+        separate[n] = n;
+      }
+      auto ninth = [](const string &name, int) { return name == "8" ? 33 : 0; };
+      try {
+        Client::bestRoute(many, separate, ninth, result, true);
+        assert(false);
+      } catch (const Client::NoRoute &) {}
+      assert(result.size() == 8);
+      assert(Client::bestRoute(many, separate, ninth, result, true, 1) == "8");
+    }
     assert(Client::bestRoute(g, hosts, healthy, result, false) == "a");
     assert(result.size() == 1);
     result.clear();
@@ -279,6 +323,17 @@ proxies:
       "  - {name: Test, type: trojan, server: alternate.invalid, port: 443, "
       "password: redacted, sni: test.invalid, skip-cert-verify: true, udp: false}\n";
     mapped.trojanHosts = snapshotHosts(snapshot);
+    auto originalFirst = mapped;
+    originalFirst.preferOriginal = true;
+    Catalog originalCatalog;
+    assert(runtimeYaml(profile, originalFirst, "abc", {}, &originalCatalog) == kept);
+    assert(originalCatalog.matched.at("Test") == "example.invalid");
+    auto changedName = profile;
+    changedName.replace(changedName.find("name: Test"), 10, "name: NewNode");
+    runtimeYaml(changedName, originalFirst, "abc", {}, &originalCatalog);
+    assert(originalCatalog.matched.at("NewNode") == "example.invalid");
+    runtimeYaml(changedName, mapped, "abc", {}, &originalCatalog);
+    assert(originalCatalog.matched.empty());
     auto result = runtimeYaml(profile, mapped, "abc");
     assert(result.find("alternate.invalid") != string::npos &&
            result.find("example.invalid") == string::npos &&
@@ -496,7 +551,37 @@ proxies:
     {
       Client fresh;
       assert(fresh.automatic() && fresh.options.trojanHosts->size() == 121);
+      assert(fresh.options.preferOriginal);
+      auto path = fresh.verifiedPath;
+      save(path, "not json");
+      assert(!subscription::VerifiedRoute::load(path).checked);
+      save(fresh.raw, profile);
+      Catalog info;
+      runtimeYaml(profile, fresh.options, fresh.secret, {}, &info);
+      auto id = sha(string("Test") + '\0' + info.endpoints.at("Test"));
+      auto scope = fresh.routeScope(profile);
+      subscription::VerifiedRoute entry{scope, id, "original", time(nullptr)};
+      entry.write(path);
+      auto record = subscription::VerifiedRoute::load(path);
+      assert(record.valid(scope, entry.checked + 899));
+      assert(!record.valid(scope, entry.checked + 900));
+      assert(!record.valid(scope, entry.checked - 1));
+      assert(!record.valid(fresh.routeScope(profile + "# changed"), entry.checked));
+      fresh.email = "other@example.invalid";
+      fresh.restoreVerifiedRoute();
+      assert(!fresh.resumedRoute);
+      fresh.email.clear();
+      fresh.restoreVerifiedRoute();
+      assert(fresh.resumedRoute && fresh.options.preferOriginal);
+      assert(readFile(path).find("example.invalid") == string::npos);
+      fresh.fallbackFile = data / "backup.yaml";
+      save(fresh.fallbackFile, profile);
+      auto local = fresh.fileFallback(fresh.options);
+      assert(!local.preferOriginal && local.fallbackVersion == sha(profile));
+      assert(local.trojanHosts->size() == 1);
+      fs::remove(fresh.fallbackFile);
       fresh.logout();
+      assert(!fs::exists(path) && !fresh.resumedRoute);
       assert(fresh.automatic());
     }
     {
@@ -656,6 +741,33 @@ proxies:
     assert(c.automatic() && c.matched.empty());
     c.autoPick();
     assert(c.groups.at("Test").current == "DIRECT");
+    {
+      auto unreachable = string(
+          "proxies: [{name: TestNode, type: trojan, server: 127.0.0.1, port: 1, "
+          "password: dummy, sni: test.invalid, udp: false, skip-cert-verify: false}]\n"
+          "proxy-groups: [{name: LocalGroup, type: select, proxies: [TestNode]}]\n"
+          "rules: ['MATCH,LocalGroup']\n");
+      auto local = c.options;
+      local.trojanHosts = snapshotHosts(
+          "proxies: [{name: TestNode, type: trojan, server: backup.invalid, port: 1, "
+          "sni: test.invalid, udp: false, skip-cert-verify: false}]\n");
+      unreachable += "hosts: {backup.invalid: 127.0.0.1}\n";
+      auto oldProfile = readFile(c.run);
+      auto oldPid = c.pid;
+      try { c.applyOnce(local, unreachable, true); assert(false); }
+      catch (const Client::NoRoute &) {}
+      assert(c.pid == oldPid && readFile(c.raw) == sample && readFile(c.run) == oldProfile);
+      assert(c.groups.at("Test").current == "DIRECT" && !fs::exists(c.verifiedPath));
+      c.apply(local, unreachable);
+      auto before = readFile(c.run);
+      assert(c.options.preferOriginal && c.matched.at("TestNode") == "127.0.0.1");
+      try { c.connectProxy(false, false); assert(false); }
+      catch (const Client::NoRoute &) {}
+      assert(c.pid && c.options.preferOriginal && readFile(c.run) == before);
+      assert(readFile(c.raw) == unreachable && c.groups.count("LocalGroup"));
+      c.apply(defaultOptions, sample);
+      c.select("Test", "DIRECT");
+    }
     c.setAutomatic(false);
     try {
       c.setAutomatic(true);
@@ -775,7 +887,9 @@ proxies:
       pending.wait();
       assert(downloads == 2 && c.pid && readFile(c.raw) == good);
       auto revision = c.refreshRevision;
+      auto generation = c.generation;
       c.refresh(&pending);
+      assert(c.generation == generation);
       assert(!pending.valid() && c.refreshRevision == revision + 1 &&
              c.usedBytes == 3 && c.due - c.lastRefresh == 6 * 3600);
       c.password = pass;
