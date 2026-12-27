@@ -25,6 +25,16 @@ struct Traffic {
     snprintf(buf, sizeof buf, "%.1f %s", bytes / divisor, unit);
     return buf;
   }
+  static string downloadTest(int port) {
+    constexpr size_t bytes = 1 << 20;
+    auto started = now();
+    auto response = request("https://speed.cloudflare.com/__down?bytes=" + to_string(bytes),
+                            "GET", "", "", false, "FreeCat", port);
+    auto elapsed = now() - started;
+    if (response.status != 200 || response.data.size() != bytes || elapsed <= 0)
+      throw Error("下载测速响应异常，未收到完整的 1 MiB 数据");
+    return "混合端口 · Cloudflare 下载均速 " + speed(bytes / elapsed) + "（含建连时间）";
+  }
   void push(Sample s) {
     while (!samples.empty() && s.time - samples.front().time > 60)
       samples.pop_front();

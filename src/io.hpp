@@ -12,6 +12,7 @@
 #include <json-c/json.h>
 #include <limits>
 #include <map>
+#include <memory>
 #include <set>
 #include <sys/file.h>
 #include <sys/prctl.h>

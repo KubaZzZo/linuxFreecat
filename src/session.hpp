@@ -47,6 +47,7 @@ struct RouteWatch {
   unsigned long generation = 0;
   long long next = 0;
   bool confirming = false;
+  int primaryFailure = 0;
   void track(const string &current, unsigned long version, long long now) {
     if (current == node && version == generation) return;
     node = current;

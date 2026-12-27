@@ -506,6 +506,37 @@ int main(int argc, char **argv) {
   w.render();
   assert(gtk_widget_get_visible(w.routeAction) &&
          string(gtk_button_get_label(GTK_BUTTON(w.routeAction))) == "重新优选");
+  {
+    auto &current = w.client.groups.at(w.client.primaryGroup()).current;
+    auto priorNode = exchange(current, "Local");
+    bool priorTun = exchange(w.client.options.tun, true);
+    auto previousQuality = w.client.quality;
+    w.client.quality.bind({{"Local", "fixture"}});
+    w.watch.track("Local", w.client.generation, 100);
+    w.staleRouteTest = false;
+    auto probe = [&](int at, int delay) {
+      promise<int> result;
+      w.routeTest = result.get_future();
+      if (delay == -1) result.set_exception(make_exception_ptr(TransportError(CURLE_OPERATION_TIMEDOUT)));
+      else result.set_value(delay);
+      w.monitorRoute(at);
+      assert(!w.job.valid() && !w.routeTest.valid());
+    };
+    probe(160, -2);
+    assert(w.watch.confirming && w.watch.next == 170);
+    probe(170, -1);
+    assert(w.watch.confirming && w.watch.next == 180);
+    assert(w.client.quality.recent("Local", time(nullptr)).empty());
+    probe(180, 112);
+    auto samples = w.client.quality.recent("Local", time(nullptr));
+    assert(samples.size() == 1 && samples.front().ms == 112);
+    assert(samples.front().target[0] == -2 && samples.front().target[1] == 112);
+    assert(!w.watch.confirming && w.watch.next == 240);
+    w.client.quality = move(previousQuality);
+    w.client.options.tun = priorTun;
+    current = priorNode;
+    w.watch = {};
+  }
   if (w.connected()) {
     auto original = w.lastExit;
     w.lastExit = {"连接超时", "连接超时"};

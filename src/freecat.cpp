@@ -7,6 +7,28 @@
 #include <deque>
 #include <utility>
 #include <libayatana-appindicator/app-indicator.h>
+#ifdef GDK_WINDOWING_WAYLAND
+#include <gdk/gdkwayland.h>
+#endif
+
+// Ayatana falls back to GtkStatusIcon when the D-Bus watcher is absent.
+// Its X11 tray image does not exist on Wayland, even during shell startup.
+GType trayIndicatorType() {
+#ifdef GDK_WINDOWING_WAYLAND
+  if (GDK_IS_WAYLAND_DISPLAY(gdk_display_get_default())) {
+    static GType type = g_type_register_static_simple(
+        APP_INDICATOR_TYPE, "FreeCatWaylandIndicator", sizeof(AppIndicatorClass),
+        [](gpointer klass, gpointer) {
+          APP_INDICATOR_CLASS(klass)->fallback = [](AppIndicator *) -> GtkStatusIcon * {
+            return nullptr;
+          };
+        }, sizeof(AppIndicator), nullptr, GTypeFlags(0));
+    return type;
+  }
+#endif
+  return APP_INDICATOR_TYPE;
+}
+
 using W = GtkWidget *;
 using Action = function<void()>;
 W box(W parent, bool horizontal = false, int gap = 12) {
@@ -125,13 +147,6 @@ string maskEmail(const string &email) {
   auto head = g_utf8_offset_to_pointer(start, count >= 6 ? 3 : count > 1 ? 1 : 0);
   auto tail = g_utf8_offset_to_pointer(start, count >= 6 ? count - 2 : count);
   return string(start, head - start) + "****" + tail;
-}
-string dateText(time_t t, const char *fmt) {
-  tm dt{};
-  char buf[80] = {};
-  if (localtime_r(&t, &dt))
-    strftime(buf, sizeof buf, fmt, &dt);
-  return buf;
 }
 string fold(string s) {
   auto t = g_utf8_casefold(s.c_str(), -1);
@@ -310,7 +325,7 @@ struct Window {
     item("退出自由猫", [] { quitting = true; });
     gtk_widget_show_all(menu);
     indicator = APP_INDICATOR(
-        g_object_new(APP_INDICATOR_TYPE, "id", "freecat-linux", "category",
+        g_object_new(trayIndicatorType(), "id", "freecat-linux", "category",
                      "ApplicationStatus", "icon-name", "freecat", nullptr));
     app_indicator_set_title(indicator, "自由猫 FreeCat");
     g_signal_connect(
@@ -328,6 +343,7 @@ struct Window {
     app_indicator_set_status(indicator, APP_INDICATOR_STATUS_ACTIVE);
   }
   ~Window() {
+    g_signal_handlers_disconnect_by_data(gtk_settings_get_default(), this);
     g_signal_handlers_disconnect_by_data(g_network_monitor_get_default(), this);
     if (indicator) {
       g_signal_handlers_disconnect_by_data(indicator, this);
@@ -424,20 +440,29 @@ struct Window {
     if (routeTest.valid()) {
       if (routeTest.wait_for(0ms) != future_status::ready) return;
       int delay = 0;
-      bool measured = false;
-      try { delay = routeTest.get(); measured = true; }
-      catch (const Error &) { /* Confirm a controller failure on the next probe. */ }
+      try { delay = routeTest.get(); }
+      catch (const Error &e) {
+        if (!staleRouteTest && !node.empty()) {
+          watch.next = now + 10;
+          log(string("测速控制器请求失败，10 秒后重试 · ") + e.what(), "WARN");
+        }
+        return;
+      }
       if (staleRouteTest || node.empty()) return;
-      if (measured) {
-        Client::Measurements sample{{node, delay}};
-        sample.targets[watch.confirming ? 1 : 0][node] = delay;
+      int target = watch.confirming ? 1 : 0;
+      Client::Measurements sample{{node, delay}};
+      sample.targets[target][node] = delay;
+      auto [level, message] = sample.report(target, client.options.net);
+      log("线路检测 · " + message, level);
+      if (watch.confirming) sample.targets[0][node] = watch.primaryFailure;
+      if (watch.confirming || delay > 0) {
         client.recordDelays(sample);
         resizePending = true;
-      }
+      } else watch.primaryFailure = delay;
       if (watch.result(delay > 0, now)) {
         recovering = true;
         work("节点连续两次检测失败，重新选线", [this] { client.autoPick(true, true); });
-      } else if (!delay)
+      } else if (delay <= 0)
         log("节点检测失败，10 秒后更换测速地址复查", "WARN");
       return;
     }
@@ -656,6 +681,8 @@ struct Window {
     gtk_text_view_scroll_to_iter(view, &end, 0, false, 0, 0);
   }
   void log(string msg, string lv = "INFO") {
+    if (!safeLogLine(msg)) msg = "已过滤日志内容";
+    client.logArchive.append(lv, msg);
     logs.push_back(
         {lv, dateText(time(nullptr), "%H:%M:%S") + "  " + lv + "  " + msg});
     if (logs.size() > 500)
@@ -858,6 +885,7 @@ struct Window {
     return it == d.end() ? -1 : it->second;
   }
   future<Client::Measurements> testing;
+  shared_ptr<atomic<gint64>> testDeadline;
   unsigned long testGeneration = 0;
   string testNode, testGroup;
   bool ignoreHistory = false;
@@ -874,25 +902,32 @@ struct Window {
     testNode = n;
     testGroup = groupName;
     ignoreHistory = history.valid();
-    testing =
-        async(launch::async, [groupName, n, members, key = client.secret, net = client.options.net] {
-          return Client::probeDelay(groupName, n, members, [&](string path) {
-            return parse(
-                request(local + path, "GET", "", "Authorization: Bearer " + key)
-                    .data);
-          }, net);
-        });
+    testDeadline = make_shared<atomic<gint64>>(G_MAXINT64);
+    testing = async(launch::async, [n, members = move(members), key = client.secret,
+                                    net = client.options.net, deadline = testDeadline] {
+      return Client::probeDelay(n, members, Client::delayController(key, deadline.get()),
+                                net, deadline.get());
+    });
     toast(n.empty() ? "整组测速中…" : "节点测速中…");
     resizePending = true;
   }
   void finishTest() {
+    if (testing.valid() && testDeadline && (!client.pid || testGeneration != client.generation))
+      *testDeadline = 0;
     if (!testing.valid() || testing.wait_for(0ms) != future_status::ready)
       return;
+    bool cancelled = testDeadline && !testDeadline->load();
+    testDeadline.reset();
     try {
       auto results = testing.get();
-      if (client.pid && testGeneration == client.generation) {
+      if (!cancelled && client.pid && testGeneration == client.generation) {
         int ok = 0;
         client.recordDelays(results);
+        for (int target : {0, 1}) {
+          if (results.targets[target].empty()) continue;
+          auto [level, message] = results.report(target, client.options.net);
+          log(message, level);
+        }
         for (auto &[name, value] : results) ok += value > 0;
         if (testNode.empty()) {
           toast("整组测速完成 · " + to_string(ok) + " / " +
@@ -908,7 +943,7 @@ struct Window {
         nextHistory = time(nullptr) + 15;
       }
     } catch (const exception &e) {
-      if (client.pid && testGeneration == client.generation)
+      if (!cancelled && client.pid && testGeneration == client.generation)
         toast(string("测速请求失败 · ") + e.what(), "WARN");
     }
     resizePending = true;
@@ -1113,12 +1148,9 @@ struct Window {
                            to_string(count));
     gtk_widget_set_visible(empty, names.empty());
     gtk_widget_set_visible(nodeScroll, !names.empty());
-    gtk_widget_set_sensitive(batch,
-                             it != client.groups.end() && !testing.valid());
-    gtk_button_set_label(GTK_BUTTON(batch),
-                         testing.valid() && testNode.empty() && testGroup == g
-                             ? "测速中…"
-                             : "整组测速");
+    bool batching = testing.valid() && testNode.empty();
+    gtk_widget_set_sensitive(batch, batching || (it != client.groups.end() && !testing.valid()));
+    gtk_button_set_label(GTK_BUTTON(batch), batching ? "取消测速" : "整组测速");
     gtk_widget_set_sensitive(group, !client.groups.empty());
     if (names.empty()) {
       nodeRenderKey.clear();
@@ -1228,8 +1260,6 @@ struct Window {
     bool auth = !c.jwt.empty();
     if (hadSession && !auth) {
       accountRevealed = false;
-      // A detached reader may still drain the previous core's pipe.
-      c.coreLog = make_shared<CoreLog>();
       logs.clear();
       gtk_entry_set_text(GTK_ENTRY(filter), "");
       gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(pause), false);
@@ -1365,6 +1395,7 @@ struct Window {
     vector<string> path;
     map<string, string> choices;
     int delay = -1;
+    time_t measured = 0;
   };
   future<RouteSample> history;
   unsigned long historyGeneration = 0;
@@ -1377,7 +1408,10 @@ struct Window {
         if (!ignoreHistory && client.pid && historyGeneration == client.generation &&
             sample.path == client.currentPath() && !sample.path.empty()) {
           auto name = sample.path.back();
-          if (sample.delay >= 0) client.delays[name] = sample.delay;
+          auto last = client.measuredAt.find(name);
+          if (sample.delay >= 0 && !watch.confirming &&
+              (last == client.measuredAt.end() || sample.measured > last->second))
+            client.delays[name] = sample.delay;
           for (auto &[groupName, choice] : sample.choices) {
             auto &g = client.groups.at(groupName);
             if (find(g.names.begin(), g.names.end(), choice) != g.names.end())
@@ -1409,8 +1443,14 @@ struct Window {
           }
         } else {
           auto h = field(j.get(), "history");
-          if (json_object_is_type(h, json_type_array) && json_object_array_length(h))
-            sample.delay = num(json_object_array_get_idx(h, json_object_array_length(h) - 1), "delay");
+          if (json_object_is_type(h, json_type_array) && json_object_array_length(h)) {
+            auto latest = json_object_array_get_idx(h, json_object_array_length(h) - 1);
+            sample.delay = num(latest, "delay");
+            if (auto at = g_date_time_new_from_iso8601(val(latest, "time").c_str(), nullptr)) {
+              sample.measured = g_date_time_to_unix(at);
+              g_date_time_unref(at);
+            }
+          }
         }
       }
       return sample;
@@ -1441,7 +1481,7 @@ struct Window {
   }
   void tick() {
     size_t lost = 0;
-    auto lines = client.coreLog->take(&lost);
+    auto lines = atomic_load(&client.coreLog)->take(&lost);
     if (!lines.empty()) {
       auto prefix = dateText(time(nullptr), "%H:%M:%S") + "  内核  ";
       for (auto &line : lines) {
@@ -1449,7 +1489,11 @@ struct Window {
         if (logs.size() > 500) logs.pop_front();
       }
     }
-    if (lost) log("内核日志缓冲区已满，丢弃了 " + to_string(lost) + " 条较早记录", "WARN");
+    if (client.logArchive.writeFailed.exchange(false)) {
+      caption(status, "日志写入失败，请检查数据目录权限和可用空间");
+      clearAt = time(nullptr) + 6;
+    }
+    if (lost) log("内核日志显示缓冲区已满，跳过了 " + to_string(lost) + " 条较早记录", "WARN");
     else if (!lines.empty() && page == 3 && !checked(pause) && gtk_widget_get_visible(win)) showLogs();
     if (clearAt && time(nullptr) > clearAt) {
       caption(status, "");
@@ -1482,6 +1526,7 @@ struct Window {
         if (onResult)
           onResult(serviceResult.get());
         if (!diagnosticResult.empty()) {
+          if (operation == "下载测速") log(diagnosticResult);
           if (connected() && !diagnosticExit.first.empty()) {
             lastExit = diagnosticExit;
             displayConnection();
@@ -1494,7 +1539,10 @@ struct Window {
           gtk_widget_show(diagnosis);
           diagnosticResult.clear();
         }
-        if (!client.selectionWarning.empty()) {
+        if (operation == "退出账号") {
+          caption(status, "退出账号完成");
+          clearAt = time(nullptr) + 4;
+        } else if (!client.selectionWarning.empty()) {
           toast(exchange(client.selectionWarning, {}), "WARN");
         } else if (operation == "测速并选择节点") {
           auto target = client.routeGroup(client.options.mode, client.matched);
@@ -1506,7 +1554,10 @@ struct Window {
         string m = e.what();
         if (diagnosingOverview) caption(overviewDiagnosis, "诊断未完成，请重试");
         auto transport = dynamic_cast<const TransportError *>(&e);
-        if (transport && transport->code == CURLE_OPERATION_TIMEDOUT && phase == 2)
+        if (operation == "下载测速") {
+          m = "下载测速失败 · " + m;
+          caption(diagnosis, m);
+        } else if (transport && transport->code == CURLE_OPERATION_TIMEDOUT && phase == 2)
           m = "登录请求超时，未重复提交。请重新选择网关后再登录";
         else if (transport && transport->code == CURLE_OPERATION_TIMEDOUT && phase == 3)
           m = "登录成功，订阅同步超时，请刷新订阅";
@@ -1821,7 +1872,12 @@ struct Window {
     gtk_entry_set_width_chars(GTK_ENTRY(search), 6);
     sortBy = add(r, gtk_combo_box_text_new());
     choices(sortBy, {"默认顺序", "延迟优先", "评分优先"}, "延迟优先");
-    batch = button(r, "整组测速", [this] { measure(""); });
+    batch = button(r, "整组测速", [this] {
+      if (testing.valid() && testDeadline && testNode.empty()) {
+        *testDeadline = 0;
+        toast("已取消整组测速");
+      } else measure("");
+    });
     filters = style(add(p, gtk_flow_box_new()), "filters");
     gtk_flow_box_set_selection_mode(GTK_FLOW_BOX(filters), GTK_SELECTION_NONE);
     gtk_flow_box_set_min_children_per_line(GTK_FLOW_BOX(filters), 2);
@@ -2315,6 +2371,18 @@ struct Window {
     gtk_widget_set_tooltip_text(
         diagnose,
         "检查网关、订阅和内核，并通过混合端口访问 Google 与 Cloudflare");
+    r = row(c, "下载测速", "按当前规则通过混合端口从 Cloudflare 下载 1 MiB");
+    button(r, "开始测速", [this] {
+      if (job.valid()) return;
+      if (!client.pid) return toast("请先启动内核", "WARN");
+      if (testing.valid()) return toast("请等待节点测速完成", "WARN");
+      caption(diagnosis, "正在从 Cloudflare 下载 1 MiB…");
+      gtk_widget_show(diagnosis);
+      work("下载测速", [this] {
+        diagnosticExit = {};
+        diagnosticResult = Traffic::downloadTest(client.options.port);
+      });
+    });
     r = row(c, "自动选线", "优先使用订阅入口，近期可用的线路会重新验证");
     retryRoute = button(r, "重新优选", [this] {
       if (job.valid()) return;
@@ -2375,12 +2443,12 @@ struct Window {
     });
     updateStatus = style(label(c, ""), "small");
     c = section("账号与程序");
-    style(label(c, "退出账号会清除本地订阅、收藏和选线记录。"), "small");
+    style(label(c, "退出账号会清除本地订阅、收藏、选线记录和日志。"), "small");
     style(label(c, "退出程序会断开代理并保留登录状态。"), "small");
     auto actions = box(c, true, 8);
     power = button(actions, "启动内核", [this] { powerAction(); });
     logout = style(button(actions, "退出账号", [this] {
-      if (!job.valid() && approve("确认退出账号？\n将断开代理，清除登录信息、本地订阅、选线记录、收藏和最近使用。再次使用需要重新登录。", "退出账号"))
+      if (!job.valid() && approve("确认退出账号？\n将断开代理，清除登录信息、本地订阅、选线记录、收藏、最近使用和日志。再次使用需要重新登录。", "退出账号"))
         work("退出账号", [this] { client.logout(); });
     }), "danger");
     style(button(actions, "退出程序", [] { quitting = true; }), "danger");
@@ -2589,8 +2657,26 @@ struct Window {
     style(label(p, "每 2 秒刷新 · 关闭单条连接可能中断下载或通话"), "small");
     drawConnections();
   }
+  void exportLogs() {
+    auto dialog = gtk_file_chooser_dialog_new("导出全部本地日志", GTK_WINDOW(win),
+        GTK_FILE_CHOOSER_ACTION_SAVE, "取消", GTK_RESPONSE_CANCEL, "导出", GTK_RESPONSE_ACCEPT, nullptr);
+    auto name = dateText(time(nullptr), "freecat-%Y%m%d-%H%M%S.log");
+    gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(dialog), name.c_str());
+    auto path = gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT ?
+        gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog)) : nullptr;
+    gtk_widget_destroy(dialog);
+    if (!path) return;
+    try {
+      client.logArchive.exportTo(path);
+      caption(status, "日志已导出，分享前请检查域名、地址和节点名");
+    } catch (const exception &e) {
+      caption(status, e.what());
+    }
+    g_free(path);
+    clearAt = time(nullptr) + 6;
+  }
   void logPage() {
-    auto p = pageBox(3, false), r = box(p, true, 8);
+    auto p = pageBox(3, false), r = style(box(p, true, 6), "support-actions");
     level = add(r, gtk_combo_box_text_new());
     choices(level, {"全部", "INFO", "WARN", "ERROR", "内核"}, "全部");
     filter = input(r, "搜索客户端和内核日志", true);
@@ -2600,9 +2686,13 @@ struct Window {
       caption(status, "日志已复制");
       clearAt = time(nullptr) + 4;
     });
+    button(r, "导出", [this] { exportLogs(); });
     button(r, "清空", [this] {
+      bool ok = atomic_load(&client.coreLog)->clear(client.logArchive);
       logs.clear();
       showLogs();
+      caption(status, ok ? "日志已清空" : "日志文件未完全清除，请检查目录权限");
+      clearAt = time(nullptr) + 4;
     });
     logScroll = add(p, gtk_scrolled_window_new(nullptr, nullptr), true);
     logView = style(gtk_text_view_new(), "mono");
@@ -2613,6 +2703,7 @@ struct Window {
     gtk_text_view_set_right_margin(GTK_TEXT_VIEW(logView), 14);
     gtk_text_view_set_top_margin(GTK_TEXT_VIEW(logView), 12);
     gtk_text_view_set_pixels_below_lines(GTK_TEXT_VIEW(logView), 6);
+    style(label(p, "显示最近 500 条 · 复制筛选结果 · 导出或清空全部本地日志（最多 2 MiB）"), "small");
     listen(level, "changed", [this] { showLogs(); });
     listen(filter, "changed", [this] { showLogs(); });
     listen(pause, "toggled", [this] { showLogs(); });

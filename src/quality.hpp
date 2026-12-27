@@ -76,9 +76,13 @@ struct RouteHistory {
     int overall = summarize(samples).score;
     if (target < 0) return overall;
     auto specific = recent(name, now, target);
-    if (specific.empty()) return overall;
     append(specific, {now, ms});
-    return (overall + summarize(specific).score + 1) / 2;
+    int score = specific.size() == 1 ? overall : (overall + summarize(specific).score + 1) / 2;
+    // A successful fallback can hide repeated primary failures in the aggregate.
+    // Soften the penalty for sparse histories with one assumed success.
+    auto other = recent(name, now, 1 - target);
+    int failures = count_if(other.begin(), other.end(), [](Sample s) { return s.ms <= 0; });
+    return max(0, score - 15 * failures / (int(other.size()) + 1));
   }
   void load(const fs::path &path, time_t now) {
     error_code ec;

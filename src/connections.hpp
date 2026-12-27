@@ -1,8 +1,7 @@
 #pragma once
-#include "io.hpp"
+#include "logs.hpp"
 #include <deque>
 #include <maxminddb.h>
-#include <mutex>
 #include <sstream>
 
 struct CoreLog {
@@ -10,14 +9,22 @@ struct CoreLog {
   static constexpr size_t capacity = 2048;
   deque<string> lines;
   size_t dropped = 0;
-  void append(string line) {
-    if (line.empty() || !g_utf8_validate(line.c_str(), line.size(), nullptr)) return;
-    auto lower = line;
-    for (auto &c : lower) c = g_ascii_tolower(c);
-    for (auto key : {"://", "token", "password", "secret", "authorization", "uuid",
-                     "passwd", "cookie", "private-key", "bearer ", "subscription", "?"})
-      if (lower.find(key) != string::npos) return;
+  void append(string line, LogArchive *archive = nullptr) {
+    if (!safeLogLine(line)) {
+      // Keep only a fixed error description if the message contains a private URL.
+      const char *reason = nullptr;
+      for (auto text : {"TLS handshake timeout", "TLS handshake failed", "no such host",
+                        "i/o timeout", "connection refused", "connection reset",
+                        "network is unreachable", "context deadline exceeded"})
+        if (line.find(text) != string::npos) {
+          reason = text;
+          break;
+        }
+      if (!reason) return;
+      line = reason;
+    }
     lock_guard<mutex> lock(guard);
+    if (archive) archive->append("内核", line);
     if (lines.size() == capacity) {
       lines.pop_front();
       ++dropped;
@@ -32,7 +39,13 @@ struct CoreLog {
     lines.clear();
     return result;
   }
-  void drain(int fd) {
+  bool clear(LogArchive &archive) {
+    lock_guard<mutex> lock(guard);
+    lines.clear();
+    dropped = 0;
+    return archive.clear();
+  }
+  void drain(int fd, LogArchive &archive) {
     char buf[4096];
     string line;
     while (true) {
@@ -41,11 +54,12 @@ struct CoreLog {
       if (size <= 0) break;
       for (int i = 0; i < size; ++i) {
         if (buf[i] == '\n') {
-          if (line.size() < 2048) append(line);
+          append(move(line), &archive);
           line.clear();
         } else if (line.size() < 2048) line += buf[i];
       }
     }
+    if (!line.empty()) append(line, &archive);
     close(fd);
   }
 };

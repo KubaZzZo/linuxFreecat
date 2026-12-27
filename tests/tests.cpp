@@ -60,6 +60,44 @@ int main(int argc, char **argv) {
     assert(lost == 13 && batch.size() == CoreLog::capacity && batch.front() == "13");
     assert(queue.take(&lost).empty() && !lost);
   }
+  {
+    char folder[] = "/tmp/freecat-log-test-XXXXXX";
+    if (!mkdtemp(folder)) throw Error("Could not create log fixture");
+    fs::path dir(folder), current = dir / "freecat.log", older = dir / "freecat.log.1";
+    auto exported = dir / "export.log";
+    LogArchive archive(dir);
+    CoreLog queue;
+    for (auto msg : {"PaSsWoRd: private", "https://example.invalid", "name@example.invalid",
+                     "Authorization: private", "foo\nforged", "cookie=private"})
+      assert(!archive.append("INFO", msg));
+    assert(!fs::exists(current));
+    int pipes[2];
+    if (pipe(pipes)) throw Error("Could not create log pipe");
+    string data = "GET https://private.invalid: TLS handshake timeout\ntoken=private\nconnection reset";
+    assert(write(pipes[1], data.data(), data.size()) == ssize_t(data.size()));
+    close(pipes[1]);
+    queue.drain(pipes[0], archive);
+    assert(archive.append("WARN", "Google timeout"));
+    auto first = readFile(current);
+    assert(first.find("内核  TLS handshake timeout") != string::npos &&
+           first.find("connection reset") != string::npos && first.find("private") == string::npos);
+    first.resize(LogArchive::limit, '\n');
+    save(current, first);
+    assert(archive.append("INFO", "after rotation"));
+    assert(fs::file_size(older) == LogArchive::limit);
+    LogArchive(dir).exportTo(exported);
+    assert(readFile(exported) == readFile(older) + readFile(current));
+    for (auto &path : {current, older, exported})
+      assert(fs::status(path).permissions() == (fs::perms::owner_read | fs::perms::owner_write));
+    try { archive.exportTo(exported); assert(false); } catch (const Error &) {}
+    assert(queue.clear(archive) && queue.take().empty());
+    assert(!fs::exists(current) && !fs::exists(older));
+    fs::create_symlink(exported, current);
+    assert(!archive.append("WARN", "should fail") && archive.writeFailed);
+    assert(readFile(exported).find("should fail") == string::npos);
+    assert(archive.clear());
+    fs::remove_all(dir);
+  }
   umask(0077);
   curl_global_init(CURL_GLOBAL_DEFAULT);
   if (argc == 2 && string(argv[1]) == "--route-speed") {
@@ -229,8 +267,8 @@ external-controller: 0.0.0.0:4444
         Client::bestRoute(many, separate, ninth, result, true);
         assert(false);
       } catch (const Client::NoRoute &) {}
-      assert(result.size() == 8);
-      assert(Client::bestRoute(many, separate, ninth, result, true, 1) == "8");
+      assert(result.size() == 3);
+      assert(Client::bestRoute(many, separate, ninth, result, true, 2) == "8");
     }
     assert(Client::bestRoute(g, hosts, healthy, result, false) == "a");
     assert(result.size() == 1);
@@ -256,6 +294,15 @@ external-controller: 0.0.0.0:4444
                              result, true, 0, &history) == "c");
     assert(history.recent("a", now).size() == 3);
     assert(history.recent("a", now + RouteHistory::retention).empty());
+    RouteHistory byTarget;
+    byTarget.bind(hosts);
+    for (int i = 0; i < 3; ++i) {
+      RouteHistory::append(byTarget.records[byTarget.ids.at("a")], {now, 95, {95, 100}});
+      RouteHistory::append(byTarget.records[byTarget.ids.at("c")], {now, 90, {90, 0}});
+    }
+    assert(Client::bestRoute({"a", {"a", "c"}, true}, hosts, [](const string &name, int) {
+      return name == "a" ? 95 : 90;
+    }, result, false, 0, &byTarget, nullptr, true) == "a");
     assert(RouteHistory::summarize({}).score == -1);
     assert(RouteHistory::summarize({{now, 0}, {now, -2}}).score == 0);
     auto stats = RouteHistory::summarize({{now, 80}, {now, 0}, {now, 120}});
@@ -284,6 +331,24 @@ external-controller: 0.0.0.0:4444
       }
       assert(seen.size() == size_t(2 * count));
     }
+    {
+      Group many;
+      map<string, string> shared;
+      for (int i = 0; i < 12; ++i) {
+        many.names.push_back(to_string(i));
+        shared[to_string(i)] = to_string(i / 2);
+      }
+      set<pair<string, int>> seen;
+      for (int attempt = 0; attempt < 4; ++attempt) {
+        try {
+          Client::bestRoute(many, shared, [](const string &, int) { return 0; }, result, true, attempt);
+          assert(false);
+        } catch (const Client::NoRoute &) {}
+        for (int target : {0, 1})
+          for (auto &[name, ms] : result.targets[target]) seen.emplace(name, target);
+      }
+      assert(seen.size() == 24);
+    }
     int calls = 0;
     assert(Client::bestRoute({"a", {"a"}, true}, hosts,
         [&](const string &, int round) { ++calls; return round ? 23 : 0; },
@@ -303,7 +368,7 @@ external-controller: 0.0.0.0:4444
       assert(g.current == "a" && !result.count("DIRECT") && !result.count("unmatched"));
     }
   }
-  auto delays = Client::probeDelay("", "A/B", {}, [&](string path) {
+  auto delays = Client::probeDelay("A/B", {}, [&](string path) {
     assert(path.find("A%2FB") != string::npos);
     if (++attempts == 1)
       throw HttpError(504);
@@ -313,25 +378,32 @@ external-controller: 0.0.0.0:4444
   assert(attempts == 2 && delays.at("A/B") == 89);
   attempts = 0;
   auto timeout = Client::probeDelay(
-      "", "node", {}, [&](string) -> Json { ++attempts; throw HttpError(504); });
+      "node", {}, [&](string) -> Json { ++attempts; throw HttpError(504); });
   assert(attempts == 2 && timeout.at("node") == 0);
-  auto partial = Client::probeDelay(
-      "group", "", {"a", "b"}, [](string) { return parse(R"({"b":126})"); });
-  attempts = 0;
-  auto recovered = Client::probeDelay("group", "", {"a", "b"}, [&](string) {
-    return parse(++attempts == 1 ? R"({"a":45})" : R"({"a":0,"b":80})");
+  atomic<int> active = 0, requests = 0;
+  auto recovered = Client::probeDelay("", {"a", "b", "c", "d"}, [&](string path) {
+    ++requests;
+    auto concurrent = ++active;
+    assert(concurrent <= 3);
+    this_thread::sleep_for(2ms);
+    --active;
+    assert(path.find("/proxies/") == 0 && path.find("timeout=6000&expected=204") != string::npos);
+    bool primary = path.find("gstatic") != string::npos;
+    if (path.find("/a/") != string::npos && primary) throw HttpError(504);
+    if (path.find("/b/") != string::npos && !primary) throw HttpError(503);
+    if (path.find("/d/") != string::npos) throw HttpError(504);
+    return parse(primary ? R"({"delay":45})" : R"({"delay":80})");
   });
-  assert(attempts == 2 && recovered.at("a") == 45 && recovered.at("b") == 80);
-  assert(recovered.targets[1].at("b") == 0 && recovered.targets[0].at("b") == 80);
-  attempts = 0;
-  auto complete = Client::probeDelay("group", "", {"a"}, [&](string) {
-    ++attempts;
-    return parse(R"({"a":45})");
-  });
-  assert(attempts == 1 && complete.at("a") == 45);
-  assert(partial.at("a") == 0 && partial.at("b") == 126);
+  assert(requests == 8 && recovered.at("a") == 80 && recovered.at("b") == 45);
+  assert(recovered.at("c") == 45 && recovered.at("d") == 0);
+  assert(recovered.targets[1].at("b") == -2 && recovered.targets[0].at("a") == 0);
+  assert(recovered.report(0, {}).second.find("Google · 成功 2 / 4") != string::npos);
+  assert(recovered.report(1, {}).second.find("(503) 1") != string::npos);
+  atomic<gint64> cancelled = 0;
+  assert(Client::probeDelay("", {"a"}, [](string) -> Json { throw Error("cancelled"); },
+                            {}, &cancelled).empty());
   try {
-    Client::probeDelay("", "node", {},
+    Client::probeDelay("node", {},
                        [](string) -> Json { throw HttpError(401); });
     assert(false);
   } catch (HttpError &e) {
@@ -683,6 +755,11 @@ dns: {enable: true}
         assert(c.groups.at("Route").current == "first" && c.selections == saved);
         c.selectRoute("rule", eligible, false, [](const string &,int){return 25;});
         assert(c.groups.at("Route").current == "本地 🐈 #1" && c.selections == saved);
+        c.selectRoute("rule", eligible, true, [](const string &name, int) {
+          assert(name == "first");
+          return 120;
+        }, false, true);
+        assert(c.groups.at("Route").current == "first" && c.selections == saved);
       }
       c.logout();
       assert(!fs::exists(c.historyPath) && c.quality.records.empty() && c.selections.empty());
@@ -764,7 +841,9 @@ dns: {enable: true}
         save(staged.back(), "fixture");
       }
       save(fresh.data / "unrelated.new", "keep");
+      assert(fresh.logArchive.append("INFO", "old event"));
       fresh.logout();
+      assert(!fs::exists(fresh.data / "freecat.log"));
       for (auto &file : staged) assert(!fs::exists(file));
       assert(readFile(fresh.data / "unrelated.new") == "keep");
       assert(!fs::exists(path) && !fresh.resumedRoute);
@@ -946,7 +1025,7 @@ dns: {enable: true}
     c.configureNetwork(advanced);
     assert(c.memberId("Probe") == memberBefore && c.quality.ids.at("Probe") != historyBefore);
     bool customProbe = false;
-    Client::probeDelay("", "VM", {}, [&](string path) {
+    Client::probeDelay("VM", {}, [&](string path) {
       if (path.find(escape(advanced.url(0))) != string::npos) customProbe = true;
       return parse(R"({"delay":20})");
     }, advanced);

@@ -108,11 +108,14 @@ struct Client {
   string selectionWarning;
   string relayGroup, preRelayNode;
   Autostart autostart;
+  LogArchive logArchive{data};
   shared_ptr<CoreLog> coreLog = make_shared<CoreLog>();
+  thread logReader;
   pid_t pid = 0;
   Desktop desktop;
   map<string, Group> groups;
   map<string, int> delays;
+  map<string, time_t> measuredAt;
   RouteHistory quality;
   fs::path historyPath = data / "route-history-v1.txt";
   Json settings;
@@ -739,7 +742,7 @@ struct Client {
         if (!externalSnapshot && next.trojanHosts && !catalog.matched.empty() && relayGroup.empty() &&
             (requireSelection || !automatic() || (update && (desktop.active || next.tun)) ||
              (next.tun && !previous.tun))) {
-          pickRoute(next.mode, catalog.matched, false, true, false, next.preferOriginal);
+          pickRoute(next.mode, catalog.matched, next.net, false, true);
           verified = next.mode != "direct";
         }
       }
@@ -790,6 +793,7 @@ struct Client {
       catch (...) { options = previous; throw; }
     }
     delays.clear();
+    measuredAt.clear();
     switchGuards.clear();
     ++generation;
   }
@@ -932,6 +936,7 @@ public:
     ++generation;
     groups.clear();
     delays.clear();
+    measuredAt.clear();
     protocols.clear();
     json_object_object_foreach(all, k, v) {
       protocols[k] = val(v, "type");
@@ -1047,12 +1052,42 @@ public:
   struct Measurements : map<string, int> {
     using map<string, int>::map;
     RouteHistory::Targets targets;
+    pair<string, string> report(int target, const Network &net) const {
+      const auto &samples = targets.at(target);
+      string label = target ? "Cloudflare" : "Google";
+      if (!net.get(target ? "url1" : "url0").empty()) label = target ? "备用地址" : "主地址";
+      int ok = 0, unavailable = 0;
+      for (const auto &[name, ms] : samples) {
+        ok += ms > 0;
+        unavailable += ms == -2;
+      }
+      auto timeouts = samples.size() - ok - unavailable;
+      string result = label + " · 成功 " + to_string(ok) + " / " + to_string(samples.size());
+      if (ok && samples.size() == 1) result += " · " + to_string(samples.begin()->second) + " ms";
+      if (timeouts) result += " · 超时 (504) " + to_string(timeouts);
+      if (unavailable) result += " · 不可用 (503) " + to_string(unavailable);
+      return {ok == int(samples.size()) ? "INFO" : "WARN", result};
+    }
   };
   void recordDelays(const Measurements &results) {
-    for (auto &[name, ms] : results) delays[name] = ms;
-    quality.record(historyPath, results, time(nullptr), results.targets);
+    auto now = time(nullptr);
+    for (auto &[name, ms] : results) {
+      delays[name] = ms;
+      measuredAt[name] = now;
+    }
+    quality.record(historyPath, results, now, results.targets);
+  }
+  void recordRoute(const Measurements &results, const Network &net) {
+    recordDelays(results);
+    for (int target : {0, 1}) {
+      if (results.targets[target].empty()) continue;
+      auto [level, message] = results.report(target, net);
+      logArchive.append(level, "自动选线 · " + message);
+    }
   }
   using Probe = function<int(const string &, int)>;
+  static constexpr size_t probeConcurrency = 3;
+  static constexpr int routeTimeout = 4500;
   // Probe at most one node per host in each wave before trying another port.
   static string bestRoute(const Group &g, const map<string, string> &hosts,
                           const Probe &probe, Measurements &results, bool force,
@@ -1068,34 +1103,42 @@ public:
     // on first connect instead of accepting the first responsive default.
     for (size_t i = 0; i < candidates.size(); ++i) {
       auto &name = candidates[i];
-      auto key = firstConnect ? to_string(i * 8 / candidates.size()) : hosts.at(name);
+      auto key = firstConnect ? to_string(i * probeConcurrency / candidates.size()) : hosts.at(name);
       buckets[key].push_back(name);
     }
     if (buckets.empty()) throw Error("没有匹配的节点，请关闭自动选线并刷新订阅");
     if (!firstConnect && !force && !quitting && hosts.count(g.current) && !subscriptionNotice(g.current) &&
         find(g.names.begin(), g.names.end(), g.current) != g.names.end()) {
-      results[g.current] = probe(g.current, 0);
-      results.targets[0][g.current] = results[g.current];
-      if (results[g.current] > 0 && !quitting) return g.current;
+      int delay = probe(g.current, 0);
+      if (delay != -1) {
+        results[g.current] = delay;
+        results.targets[0][g.current] = delay;
+        if (delay > 0 && !quitting) return g.current;
+      }
     }
-    for (auto &[host, names] : buckets) {
+    // Count visits to each host separately. A host skipped in a batch must
+    // not advance its port rotation while other hosts are being tested.
+    vector<string> order;
+    for (const auto &bucket : buckets) order.push_back(bucket.first);
+    const auto width = min(probeConcurrency, order.size());
+    for (size_t i = 0; i < width; ++i) {
+      size_t index = attempt * width + i;
+      auto &names = buckets.at(order[index % order.size()]);
+      const size_t visits = index / order.size();
       const auto count = names.size();
       // Visit pairs in order. For even sizes shift by one after each full
       // sweep so a node isn't permanently tied to the same test URL.
-      size_t offset = 2 * attempt;
-      if (count % 2 == 0) offset += attempt / (count / 2);
+      size_t offset = 2 * visits;
+      if (count % 2 == 0) offset += visits / (count / 2);
       rotate(names.begin(), names.begin() + offset % count, names.end());
       // A failed current node already used the first URL. Keep the second
       // slot intact so its candidate still gets a turn on the other URL.
       if (results.count(names.front())) names.front() = names.back();
     }
-    // Subscription hosts are not bounded by the bundled list. Rotate batches.
-    vector<string> order;
-    for (const auto &bucket : buckets) order.push_back(bucket.first);
     for (int round = 0; round < 2 && !quitting; ++round) {
       map<string, future<int>> jobs;
-      for (size_t i = 0; i < min<size_t>(8, order.size()); ++i) {
-        auto &names = buckets.at(order[(attempt * 8 + i) % order.size()]);
+      for (size_t i = 0; i < width; ++i) {
+        auto &names = buckets.at(order[(attempt * width + i) % order.size()]);
         const auto &name = names[round % names.size()];
         if (!round && results.count(name)) continue;
         jobs.emplace(name, async(launch::async, probe, name, round));
@@ -1105,10 +1148,10 @@ public:
       auto now = time(nullptr);
       for (auto &[name, job] : jobs) {
         int delay = job.get();
-        if (delay < 0) continue; // cancelled probes have no latency sample
+        if (delay == -1) continue; // cancelled probes have no latency sample
         results[name] = delay;
         results.targets[round][name] = delay;
-        if (!delay) continue;
+        if (delay <= 0) continue;
         int score = history ? history->predicted(name, delay, now, round) : 0;
         if (guard) score -= guard->penalty(name, g_get_monotonic_time() / G_USEC_PER_SEC);
         if (best.empty() || score > bestScore ||
@@ -1161,44 +1204,53 @@ public:
     }
     return {};
   }
-  static int routeDelay(const string &key, const string &name, int round, Network net) {
-    return routeRequest(key, name, round, nullptr, net);
+  using DelayGet = function<Json(string)>;
+  static int probeTarget(const string &name, const string &url, int timeout, const DelayGet &get) {
+    auto path = "/proxies/" + escape(name) + "/delay?timeout=" + to_string(timeout) +
+                "&expected=204&url=" + escape(url);
+    try {
+      auto reply = get(path);
+      auto delay = num(reply.get(), "delay");
+      if (delay <= 0 || delay > 60000) throw Error("控制器返回的延迟无效");
+      return int(delay);
+    } catch (const HttpError &e) {
+      if (e.status == 503) return -2;
+      if (e.status == 504) return 0;
+      throw;
+    }
   }
-  static int routeRequest(const string &key, const string &name, int round,
-                          atomic<gint64> *deadline, const Network &net, int timeout = 4500) {
-      auto url = net.url(round);
+  static DelayGet delayController(const string &key, const atomic<gint64> *deadline = nullptr) {
+    return [key, deadline](string path) {
+      return parse(request(local + path, "GET", "", "Authorization: Bearer " + key,
+                           false, "FlClash", 0, false, deadline).data);
+    };
+  }
+  static int routeDelay(const string &key, const string &name, int round, Network net) {
+    return probeTarget(name, net.url(round), routeTimeout, delayController(key));
+  }
+  static Probe routeProbe(const string &key, Network net = {}) {
+    auto deadline = make_shared<atomic<gint64>>(G_MAXINT64);
+    return [deadline, net, get = delayController(key, deadline.get())](const string &name, int round) {
       try {
-        auto path = "/proxies/" + escape(name) +
-                    "/delay?timeout=" + to_string(timeout) + "&expected=204&url=" + escape(url);
-        auto j = parse(request(local + path, "GET", "", "Authorization: Bearer " + key,
-                               false, "FlClash", 0, false, deadline).data);
-        auto delay = num(j.get(), "delay");
-        if (delay <= 0 || delay > INT_MAX) return 0;
-        if (deadline) {
+        int delay = probeTarget(name, net.url(round), routeTimeout, get);
+        if (delay > 0) {
           gint64 open = G_MAXINT64;
           deadline->compare_exchange_strong(open, g_get_monotonic_time() + 180000);
         }
-        return int(delay);
-      } catch (const HttpError &e) {
-        if (e.status != 503 && e.status != 504) throw;
+        return delay;
       } catch (const TransportError &e) {
-        if (deadline && e.code == CURLE_ABORTED_BY_CALLBACK) return -1;
-        if (e.code != CURLE_OPERATION_TIMEDOUT) throw;
+        if (e.code == CURLE_ABORTED_BY_CALLBACK) return -1;
+        throw;
       }
-      return 0;
-  }
-  static Probe routeProbe(const string &key, Network net = {}, int timeout = 4500) {
-    auto deadline = make_shared<atomic<gint64>>(G_MAXINT64);
-    return [key, deadline, net, timeout](const string &name, int round) {
-      return routeRequest(key, name, round, deadline.get(), net, timeout);
     };
   }
-  void pickRoute(const string &mode, const map<string, string> &hosts, bool force = false,
-                 bool staging = false, bool recovery = false, bool original = false) {
-    selectRoute(mode, hosts, force, routeProbe(secret, options.net, original ? 1800 : 4500), staging, recovery);
+  void pickRoute(const string &mode, const map<string, string> &hosts, const Network &net,
+                 bool force = false, bool staging = false, bool recovery = false) {
+    selectRoute(mode, hosts, force, routeProbe(secret, net), staging, recovery, net);
   }
   void selectRoute(const string &mode, const map<string, string> &hosts,
-                   bool force, const Probe &probe, bool staging = false, bool recovery = false) {
+                   bool force, const Probe &probe, bool staging = false, bool recovery = false,
+                   const Network &net = {}) {
     if (mode == "direct" || !relayGroup.empty()) return;
     auto target = routeGroup(mode, hosts);
     auto &attempt = routeAttempts[mode == "global"];
@@ -1208,6 +1260,7 @@ public:
     try {
       auto guard = force && !recovery ? nullptr : &switchGuards[target];
       auto group = groups.at(target);
+      const auto failedNode = group.current;
       auto saved = selections.find(sha(target));
       bool savedMember = false;
       if (saved != selections.end()) {
@@ -1221,15 +1274,19 @@ public:
             break;
           }
       }
+      if (recovery && any_of(group.names.begin(), group.names.end(), [&](const string &name) {
+            return name != failedNode && hosts.count(name) && !subscriptionNotice(name);
+          })) {
+        group.names.erase(remove(group.names.begin(), group.names.end(), failedNode), group.names.end());
+      }
       bool first = !force && !savedMember && !attempt;
-      best = bestRoute(group, hosts, probe, results, force, attempt, first ? nullptr : &quality,
-                       first ? nullptr : guard, first);
+      best = bestRoute(group, hosts, probe, results, force, attempt, &quality, guard, first);
     } catch (...) {
       if (!results.empty() && !quitting) ++attempt;
-      if (!quitting) recordDelays(results);
+      if (!quitting) recordRoute(results, net);
       throw;
     }
-    recordDelays(results);
+    recordRoute(results, net);
     select(target, best, false, staging, keepPreference);
     if (!staging) rememberRoute(best);
     if (force) ++attempt;
@@ -1238,7 +1295,7 @@ public:
   void autoPick(bool force = false, bool recovery = false) {
     if (!pid || !automatic() || matched.empty() || options.mode == "direct" || !relayGroup.empty()) return;
     try {
-      pickRoute(options.mode, matched, force, false, recovery, options.preferOriginal);
+      pickRoute(options.mode, matched, options.net, force, false, recovery);
     } catch (const NoRoute &) {
       if (quitting) throw;
       if (options.preferOriginal || !options.fallbackVersion.empty()) {
@@ -1277,7 +1334,7 @@ public:
     };
     if (pid && automatic() && !matched.empty() && (desktop.active || options.tun)) {
       try {
-        pickRoute(mode, matched, false, false, false, options.preferOriginal);
+        pickRoute(mode, matched, options.net);
       } catch (const NoRoute &) {
         if (quitting || (!options.preferOriginal && options.fallbackVersion.empty())) throw;
         auto fallback = options;
@@ -1300,46 +1357,55 @@ public:
       throw;
     }
   }
-  static Measurements probeDelay(const string &group, const string &node,
-                                 const vector<string> &members,
-                                 const function<Json(string)> &get, const Network &net = {}) {
+  static Measurements probeDelay(const string &node, const vector<string> &members,
+                                 const DelayGet &get, const Network &net = {},
+                                 const atomic<gint64> *deadline = nullptr) {
     const bool batch = node.empty();
-    string path =
-        (batch ? "/group/" + escape(group) : "/proxies/" + escape(node)) +
-        "/delay?timeout=";
-    Measurements results;
-    for (int i = 0; i < 2; ++i) {
-      // Preserve the historical Cloudflare-first order for default probes.
-      int target = net.get("url0").empty() && net.get("url1").empty() ? 1 - i : i;
-      auto url = net.url(target);
-      auto &observed = results.targets[target];
-      Json response;
-      int failure = 0;
-      try {
-        response = get(path + (i ? "6000" : "5000") + "&expected=204&url=" + escape(url));
-      } catch (const HttpError &e) {
-        if (e.status != 504 && e.status != 503) throw;
-        if (e.status == 503) failure = -2;
-      } catch (const TransportError &e) {
-        if (e.code != CURLE_OPERATION_TIMEDOUT) throw;
+    const size_t count = batch ? members.size() : 1;
+    const bool custom = !net.get("url0").empty() || !net.get("url1").empty();
+    vector<array<int, 2>> samples(count, {-1, -1});
+    atomic<size_t> next = 0;
+    auto run = [&] {
+      while (!quitting && (!deadline || deadline->load() > 0)) {
+        size_t index = next++;
+        if (index >= count) return;
+        const string &name = batch ? members[index] : node;
+        // Alternate the first target across members to balance warm connections.
+        int first = batch ? index % 2 : (custom ? 0 : 1);
+        try {
+          for (int target : {first, 1 - first}) {
+            int ms = probeTarget(name, net.url(target), 6000, get);
+            samples[index][target] = ms;
+            if ((!batch && ms > 0) || quitting || (deadline && deadline->load() <= 0)) break;
+          }
+        } catch (...) {
+          next = count;
+          throw;
+        }
       }
-      auto collect = [&](const string &name) {
-        auto delay = response ? num(response.get(), batch ? name.c_str() : "delay") : 0;
-        observed[name] = delay > 0 && delay <= 60000 ? int(delay) : failure;
-        if (results[name] <= 0) results[name] = observed[name];
-      };
-      if (batch) {
-        for (const auto &name : members) collect(name);
-      } else collect(node);
-      if (all_of(results.begin(), results.end(), [](const auto &p) { return p.second > 0; }))
-        return results;
-      if (quitting)
-        break;
+    };
+    vector<future<void>> jobs;
+    for (size_t i = 1; i < min(count, probeConcurrency); ++i)
+      jobs.push_back(async(launch::async, run));
+    run();
+    for (auto &job : jobs) job.get();
+    Measurements results;
+    for (size_t i = 0; i < count; ++i) {
+      const auto &name = batch ? members[i] : node;
+      for (int target : {0, 1}) {
+        int ms = samples[i][target];
+        if (ms == -1) continue;
+        results.targets[target][name] = ms;
+        auto &best = results[name];
+        if (best <= 0 || (ms > 0 && ms < best)) best = ms;
+      }
     }
     return results;
   }
   unsigned long generation = 0;
   void resetCoreState() {
+    // Mihomo has exited. Finish archiving its pipe before restart or logout.
+    if (logReader.joinable()) logReader.join();
     relayGroup.clear();
     preRelayNode.clear();
     options.tun = false;
@@ -1347,6 +1413,7 @@ public:
     groups.clear();
     protocols.clear();
     delays.clear();
+    measuredAt.clear();
   }
   bool reapExited() {
     if (!pid || waitpid(pid, nullptr, WNOHANG) != pid)
@@ -1584,9 +1651,8 @@ public:
   void start(bool prepared = false) {
     if (pid)
       return;
-    // Detach buffered output from any previous process. Its reader owns the
-    // old shared queue until the pipe closes and cannot mix sessions.
-    coreLog = make_shared<CoreLog>();
+    // GTK can poll the queue while the worker starts a new process.
+    atomic_store(&coreLog, make_shared<CoreLog>());
     if (!prepared)
       apply(options);
     Catalog catalog;
@@ -1623,7 +1689,7 @@ public:
     }
     close(logs[1]);
     if (pid > 0) {
-      try { thread(&CoreLog::drain, coreLog, logs[0]).detach(); }
+      try { logReader = thread(&CoreLog::drain, coreLog, logs[0], ref(logArchive)); }
       catch (...) { close(logs[0]); stop(); throw; }
     }
     if (pid < 0) {
@@ -1660,8 +1726,9 @@ public:
     }
     quality = {};
     options.provider.clear();
+    atomic_store(&coreLog, make_shared<CoreLog>());
+    bool incomplete = !logArchive.clear();
     // save() stages every write beside its destination, including backups.
-    bool incomplete = false;
     for (const auto &file : {cfg / "auth.json", raw, run, data / "raw_sub.yaml.previous",
                              data / "runtime_config.yaml.previous", data / "candidate.raw",
                              data / "candidate.yaml", data / "pending-update", verifiedPath,
