@@ -1,6 +1,7 @@
 #pragma once
 #include "network.hpp"
 #include <array>
+#include <string_view>
 
 // Name, port, SNI, UDP and certificate policy must all match.
 using TrojanHosts = map<array<string, 5>, string>;
@@ -26,6 +27,7 @@ inline bool subscriptionNotice(const string &name) {
 }
 struct Catalog {
   set<string> nodes, groups, providers;
+  set<string> geo;
   map<string, string> endpoints;
   map<string, string> matched;
 };
@@ -88,6 +90,62 @@ struct ProfileYaml {
       throw Error("订阅字段需要列表");
     for (auto i = seq->data.sequence.items.start; i != seq->data.sequence.items.top; ++i)
       visit(node(*i));
+  }
+
+  // Inspect only sections that can reference Geo data. YAML aliases can
+  // share nodes or form cycles, so visit each node at most once.
+  set<string> geoFiles(Fields &top) {
+    set<string> files;
+    auto mode = text(top["geodata-mode"]);
+    string ip = !g_ascii_strcasecmp(mode.c_str(), "true") ? "geoip.dat" : "geoip.metadb";
+    vector<yaml_node_t *> pending;
+    for (auto key : {"rules", "sub-rules", "rule-providers", "dns", "sniffer"})
+      if (top[key]) pending.push_back(top[key]);
+    set<yaml_node_t *> seen;
+    while (!pending.empty()) {
+      auto item = pending.back();
+      pending.pop_back();
+      if (!seen.insert(item).second) continue;
+      if (item->type == YAML_MAPPING_NODE) {
+        for (auto p = item->data.mapping.pairs.start; p != item->data.mapping.pairs.top; ++p) {
+          pending.push_back(node(p->key));
+          pending.push_back(node(p->value));
+        }
+      } else if (item->type == YAML_SEQUENCE_NODE) {
+        each(item, [&](auto child) { pending.push_back(child); });
+      } else {
+        auto rule = text(item);
+        rule.erase(remove_if(rule.begin(), rule.end(), [](unsigned char c) { return g_ascii_isspace(c); }), rule.end());
+        for (char &c : rule) c = g_ascii_toupper(c);
+        if (rule.rfind("GEOSITE:", 0) == 0) files.insert("geosite.dat");
+        if (rule.rfind("GEOIP:", 0) == 0 && rule != "GEOIP:LAN") files.insert(ip);
+        // Include nested AND/OR/NOT predicates and source-address rules.
+        for (size_t pos = 0; pos < rule.size(); ++pos) {
+          if (pos && rule[pos - 1] != '(') continue;
+          auto type = string_view(rule).substr(pos);
+          if (type.substr(0, 4) == "SRC-") type.remove_prefix(4);
+          if (type.substr(0, 8) == "GEOSITE,") files.insert("geosite.dat");
+          if (type.substr(0, 7) == "IP-ASN,") files.insert("GeoLite2-ASN.mmdb");
+          if (type.substr(0, 6) == "GEOIP," && type.substr(6, 4) != "LAN," &&
+              type.substr(6, 4) != "LAN)" && type != "GEOIP,LAN") files.insert(ip);
+        }
+      }
+    }
+    auto nonempty = [](yaml_node_t *v) {
+      return v && v->type == YAML_SEQUENCE_NODE &&
+             v->data.sequence.items.start != v->data.sequence.items.top;
+    };
+    if (top["dns"]) {
+      auto dns = fields(top["dns"]);
+      if (nonempty(dns["fallback"])) {
+        // Mihomo enables the country filter by default with DNS fallback.
+        auto filter = dns["fallback-filter"];
+        auto f = filter && filter->type == YAML_MAPPING_NODE ? fields(filter) : Fields{};
+        if (g_ascii_strcasecmp(text(f["geoip"]).c_str(), "false")) files.insert(ip);
+        if (nonempty(f["geosite"])) files.insert("geosite.dat");
+      }
+    }
+    return files;
   }
 
   Json inventory() {
@@ -261,6 +319,7 @@ string ProfileYaml::render(const Options &o, const string &secret, const string 
   each(top["rules"], required);
   for (auto key : {"sniffer", "dns", "rule-providers"})
     if (top[key]) fields(top[key]);
+  if (expected) catalog.geo = geoFiles(top);
   bool interceptDns = o.tun;
   if (top["dns"]) {
     auto dns = fields(top["dns"]);

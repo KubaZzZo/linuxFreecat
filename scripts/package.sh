@@ -37,8 +37,7 @@ case "$arch" in
         mihomo_hash=c905e5b269be631c0b0335ea23e26693d168f01ffc6bedcd818f6e7fa86fcf94 ;;
   *) echo "unsupported Debian architecture for bundled Mihomo: $arch" >&2; exit 1 ;;
 esac
-components="$stage/usr/share/freecat"
-mkdir -p "$stage/usr/lib/freecat" "$components"
+mkdir -p "$stage/usr/lib/freecat"
 kernel_gz="$component_cache/mihomo-linux-${mihomo_arch}-v1.19.35.gz"
 kernel_url="https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-linux-${mihomo_arch}-v1.19.35.gz"
 if ! [ -f "$kernel_gz" ] || ! printf '%s  %s\n' "$mihomo_hash" "$kernel_gz" | sha256sum --check --status; then
@@ -51,32 +50,6 @@ if ! printf '%s  %s\n' "$mihomo_hash" "$kernel_gz" | sha256sum --check --status;
 fi
 gzip --decompress --stdout "$kernel_gz" > "$stage/usr/lib/freecat/mihomo"
 chmod 755 "$stage/usr/lib/freecat/mihomo"
-
-while IFS=' ' read -r asset local_name; do
-  checksum_file="$stage/$asset.sha256sum"
-  cached_asset="$component_cache/$asset"
-  base_url='https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest'
-  download "$base_url/$asset.sha256sum" "$checksum_file"
-  expected=$(awk 'NR == 1 {print $1}' "$checksum_file")
-  case "$expected" in
-    *[!0-9a-f]*|'') echo "invalid SHA-256 for bundled $asset" >&2; exit 1 ;;
-  esac
-  [ "${#expected}" -eq 64 ] || { echo "invalid SHA-256 for bundled $asset" >&2; exit 1; }
-  if [ -f "$cached_asset" ] && printf '%s  %s\n' "$expected" "$cached_asset" | sha256sum --check --status; then
-    :
-  else
-    rm -f "$cached_asset" "$cached_asset.aria2"
-    download "$base_url/$asset" "$cached_asset"
-    printf '%s  %s\n' "$expected" "$cached_asset" | sha256sum --check --status || { echo "bundled $asset checksum failed" >&2; exit 1; }
-  fi
-  install -Dm644 "$cached_asset" "$components/$local_name"
-  rm -f "$checksum_file"
-done <<'EOF'
-geoip.dat GeoIP.dat
-geoip.metadb geoip.metadb
-geosite.dat GeoSite.dat
-GeoLite2-ASN.mmdb ASN.mmdb
-EOF
 
 bash scripts/mihomo-source.sh "$arch" "$stage/usr/lib/freecat/mihomo" \
   "$component_cache" "$dir" "$stage/usr/share/doc/freecat/mihomo" "$version"

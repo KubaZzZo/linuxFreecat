@@ -15,6 +15,11 @@ done
 dpkg-deb -x "$deb" "$work"
 tar -xzf "$name.tar.gz" -C "$work"
 tar -xzf "$native" -C "$work"
+if find "$work" \( -iname 'geoip.dat' -o -iname 'geoip.metadb' -o -iname 'geosite.dat' \
+    -o -iname 'GeoLite2-ASN.mmdb' -o -iname 'ASN.mmdb' \) -print -quit | grep -q .; then
+  echo 'Unexpected Geo database in release artifacts' >&2
+  exit 1
+fi
 docs=$work/usr/share/doc/freecat/mihomo
 for file in README COPYING NOTICES buildinfo binary.sha256; do
   cmp "$work/$name/$file" "$docs/$file"

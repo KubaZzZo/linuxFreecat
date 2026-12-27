@@ -488,7 +488,7 @@ struct Client {
         return true;
     return false;
   }
-  void prepare(const string &yaml) {
+  void prepare(const Catalog &catalog) {
     binary = fs::exists(data / "managed.sha256") ? "" : findBin("mihomo");
     if (binary.empty()) {
       binary = (data / "mihomo").string();
@@ -528,33 +528,8 @@ struct Client {
         }
       }
     }
-    for (auto &[name, file] : geoNames) {
-      auto dest = data / file;
-      if (fs::exists(dest) && fs::file_size(dest) > 1024)
-        continue;
-      auto bundled = fs::path("/usr/share/freecat") / file;
-      if (fs::is_regular_file(bundled) && fs::file_size(bundled) > 1024) {
-        save(dest, readFile(bundled));
-        continue;
-      }
-      // Only fetch rules referenced by this profile on the critical path.
-      bool dat = yaml.find("geodata-mode: true") != string::npos;
-      bool needed = name == "geosite.dat"
-                        ? yaml.find("GEOSITE,") != string::npos
-                    : name == "GeoLite2-ASN.mmdb"
-                        ? yaml.find("IP-ASN,") != string::npos
-                        : (name == "geoip.dat") == dat &&
-                              yaml.find("GEOIP,") != string::npos;
-      if (!needed)
-        continue;
-      try {
-        auto sum = digest(
-            download(geoUrl + name + ".sha256sum", pid ? options.port : 0));
-        verified(dest, download(geoUrl + name, pid ? options.port : 0), sum);
-      } catch (const Error &e) {
-        throw Error("下载规则库 " + file + " 失败 · " + e.what());
-      }
-    }
+    prepareGeo(data, catalog.geo,
+               [this](string url) { return download(url, pid ? options.port : 0); });
   }
   Json api(string path, string method = "GET", string body = "") {
     if (!pid)
@@ -704,7 +679,7 @@ struct Client {
       throw InvalidProfile(e.what());
     }
     lock_guard<mutex> guard(componentFiles);
-    prepare(yaml);
+    prepare(catalog);
     if (next.tun) {
       auto problem = tunProblem(binary);
       if (!problem.empty()) throw Error(problem);

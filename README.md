@@ -4,7 +4,7 @@
 
 [![下载最新版](https://img.shields.io/github/v/release/KubaZzZo/linuxFreecat?style=for-the-badge&label=%E4%B8%8B%E8%BD%BD%E6%9C%80%E6%96%B0%E7%89%88&color=087F70)](https://github.com/KubaZzZo/linuxFreecat/releases/latest)
 
-**FreeCat Linux v2.5.0**　安装包预置 Mihomo v1.19.35 和四份 Geo 数据，首次登录及启动无需在线下载这些运行组件。内核和规则库仍可在设置中更新。安装包与源码包由 `make package` 生成到 `dist/2.5.0/`。上方链接指向 GitHub 已发布版本。
+**FreeCat Linux v2.5.0**　安装包预置 Mihomo v1.19.35。Geo 数据沿用原来的 MetaCubeX 来源，首次连接按需联网下载并校验，已有本地文件继续使用。内核和规则库可在设置中更新。安装包与源码包由 `make package` 生成到 `dist/2.5.0/`。上方链接指向 GitHub 已发布版本。
 
 **Ubuntu 24.04 及以上 · amd64**　[安装与校验](#安装) · [快速上手](#快速上手) · [历史版本](https://github.com/KubaZzZo/linuxFreecat/releases) · [反馈问题](https://github.com/KubaZzZo/linuxFreecat/issues)
 
@@ -38,13 +38,13 @@
 
 当前预编译包面向 **Ubuntu 24.04 及以上的 amd64 桌面**。请先用 `dpkg --print-architecture` 确认架构。其他发行版或 ARM64 设备可参考[源码构建](#源码构建)。
 
-将 `freecat_2.5.0_amd64.deb` 和同名的 `.sha256` 校验文件放在同一目录，在该目录中校验并安装或升级。安装包包含客户端、Mihomo 内核和 Geo 数据，下载体积会大于旧版本。
+将 `freecat_2.5.0_amd64.deb` 和同名的 `.sha256` 校验文件放在同一目录，在该目录中校验并安装或升级。安装包包含客户端、Mihomo 内核和对应的许可说明。
 
 ```sh
 sha256sum -c freecat_2.5.0_amd64.deb.sha256 && sudo apt install ./freecat_2.5.0_amd64.deb
 ```
 
-安装后从应用菜单打开 **自由猫 FreeCat**，或在终端以普通用户运行 `freecat`。首次使用仍需联网获取网关和账号订阅，Mihomo 与 Geo 运行组件已随包提供。
+安装后从应用菜单打开 **自由猫 FreeCat**，或在终端以普通用户运行 `freecat`。首次使用需联网获取网关和账号订阅。若订阅依赖尚未缓存的 Geo 数据，需能直接访问 GitHub 下载所需文件，否则首次连接会失败。恢复网络后重新连接即可重试。
 
 ## 快速上手
 
@@ -65,7 +65,7 @@ sha256sum -c freecat_2.5.0_amd64.deb.sha256 && sudo apt install ./freecat_2.5.0_
 
 ## 使用注意事项
 
-- 登录后同步订阅并启动 Mihomo。优先使用 PATH 中的 mihomo，其次使用当前用户数据目录里的内核，再使用安装包预置的官方 v1.19.35。包内核验压缩包 SHA-256，首次启动时复制到当前用户数据目录。源码构建或包内组件缺失时，客户端仍会从 GitHub 下载并校验内核。四份 Geo 数据随安装包提供，首次启动时复制到当前用户数据目录，避免登录关键路径下载。设置中的组件更新仍会联网获取较新版本。
+- 登录后同步订阅并启动 Mihomo。优先使用 PATH 中的 mihomo，其次使用当前用户数据目录里的内核，再使用安装包预置的官方 v1.19.35。打包时核验压缩包 SHA-256，首次启动时复制到当前用户数据目录。源码构建或包内组件缺失时，客户端仍会从 GitHub 下载并校验内核。使用托管内核时优先使用已更新的本地版本。
 - 再次打开会恢复登录态并自动启动内核，有本地订阅时先加载节点再同步。系统代理和 TUN 仍需按需开启。概览页的模式、系统代理与 TUN 会立即应用。端口或局域网设置需在设置页点击「应用」。开启局域网会开放未认证代理，仅在可信网络使用。策略组支持测速，选择器组可以切换节点。
 - 默认混合端口 7890。Mihomo 的控制器仅监听 127.0.0.1:9090，使用随机密钥。默认关闭窗口会退出程序。在「设置 → 启动与连接」勾选「关闭窗口时收至托盘」后，关闭窗口会保留连接，托盘不可用时最小化到任务栏。可从设置或托盘选择「退出自由猫」。断开或正常退出时，客户端会逐项恢复接管前的系统代理设置，保留运行期间手动修改的值。快照只保存在内存中，强制结束进程后请检查系统代理。GNOME 需要 gsettings，KDE 需要同版本的 kreadconfig 和 kwriteconfig（5 或 6）。
 - 使用 COS 公布的 HTTPS 域名及原始订阅地址，不跳过证书检查。遇到访问控制拒绝时请联系服务商。订阅下载默认使用 `freecatencua/v`，按 Mirage 兼容格式解密后校验 YAML。已有设置优先，升级后可在设置的「订阅 UA」中切换，普通订阅可填 `FlClash`。拒绝访问或解密失败时不会自动切换 UA。默认 24 小时刷新，可由订阅响应调整。密码只在当前进程中用于 401 重登一次，重启后登录失效请退出账号再登录。
@@ -197,6 +197,21 @@ FREECAT_ENDPOINT_SNAPSHOT=/path/to/config.redacted.yaml ./build/freecat
 - 「更新规则库」从 MetaCubeX/meta-rules-dat 的 latest 标签检查四份 SHA-256，变更文件全部通过验证后才替换。内核及规则库均在下次启动内核时生效。内核运行时下载优先使用本地混合端口，连接失败时使用默认网络。
 - 定期更新默认关闭。勾选后按 7 天检查，可通过 component_update_days 设置 1 至 365 天，0 为关闭。仅在客户端运行时生效，首次开启且没有成功记录时立即检查。两类组件分别计时，失败一小时后重试。GitHub API 限流时可稍后手动重试。
 
+### Geo 数据来源和离线使用
+
+安装包和源码包均不分发下列数据库。客户端从 [MetaCubeX/meta-rules-dat 的 latest 发布](https://github.com/MetaCubeX/meta-rules-dat/releases/tag/latest) 获取文件和对应的 `.sha256sum`。启动前只取当前配置需要的缺失文件，校验通过后才写入。连接后如仍缺文件，桌面客户端会在后台检查并更新四份数据。可在「设置」中手动更新规则库。
+
+| 上游资产 | 本地文件名 | 来源及用途 |
+| --- | --- | --- |
+| geoip.dat | GeoIP.dat | [Loyalsoldier/geoip](https://github.com/Loyalsoldier/geoip) 的国家和地区数据，使用 MaxMind GeoLite2 Country 等来源，用于 geodata-mode 开启时的 GEOIP 规则 |
+| geoip.metadb | geoip.metadb | [上游构建脚本](https://github.com/MetaCubeX/meta-rules-dat/blob/1c2632157e3aa3e80c66d0ac74a9bc620a61e18d/.github/workflows/run.yml) 将同一份 geoip.dat 转换为 Meta 格式，用于默认 GEOIP 规则和连接地区显示 |
+| geosite.dat | GeoSite.dat | [上游合并配置](https://github.com/MetaCubeX/meta-rules-dat/blob/1c2632157e3aa3e80c66d0ac74a9bc620a61e18d/configs/geosite.yaml) 汇集 v2fly/domain-list-community、GFWList 等域名清单，用于 GEOSITE 和 DNS 策略 |
+| GeoLite2-ASN.mmdb | ASN.mmdb | [xishang0128/geoip](https://github.com/xishang0128/geoip/blob/3ff39f1128a3fe93b34d8981d6921990951e63a8/.github/workflows/build.yml) 获取的 MaxMind GeoLite2 ASN 数据，用于 IP-ASN 规则 |
+
+GeoLite 数据由 [MaxMind](https://www.maxmind.com/) 提供。请遵守 [GeoLite 使用协议](https://www.maxmind.com/en/geolite/eula)，及时更新并在新版发布后 30 天内清除过期副本。Loyalsoldier/geoip 标明 CC BY-SA 4.0 和 GPL-3.0，转换后的数据仍需考虑原始数据的条款。域名清单有各自的许可，部分输入（如 [biliintl.list 和 sharepoint.list](https://github.com/xishang0128/rules/tree/8b05b32709735c98c6b2f0d3a00e8ed1fcbc7800)）未见明确再分发授权。请勿根据生成工具的许可证推断整份数据库的再分发权限。
+
+如需离线使用已保存的订阅，可提前更新规则库，或自行从上游下载所需文件，核验 SHA-256 后按表中本地文件名放到 `${XDG_DATA_HOME:-$HOME/.local/share}/freecat-linux/`。本地已有的完整文件不会在启动前重复下载。
+
 ## 常见问题
 
 - **没有托盘图标**：检查桌面是否支持 AppIndicator。没有托盘时「收起」会最小化窗口。
@@ -228,7 +243,7 @@ make package
 bash tests/package.sh
 ```
 
-Debian 包构建需要联网下载 Mihomo 和 Geo 资源，并在打包前逐个校验 SHA-256。安装后的首次启动使用包内组件，不需要再次下载它们。若构建机安装了 `aria2`，脚本会并行分段下载并将资源缓存到 `build/package-components/`。中断后重跑 `make package` 可以续传。
+Debian 包构建需要获取 Mihomo、源码、工具链和 Go 模块，无需获取 Geo 数据。若构建机安装了 `aria2`，脚本会并行分段下载内核并缓存到 `build/package-components/`。内核下载中断后重跑 `make package` 可以续传。
 
 ### Mihomo 对应源码
 
@@ -278,7 +293,9 @@ bash scripts/test-wsl.sh --cached --trust-bundled --strict
 
 ### 内核与窗口测试
 
-需联网下载内核与 Geo 数据，或预先放在测试数据目录下。窗口测试需要 xvfb、xauth、dbus-run-session 和中文字体。设置 `FREECAT_TEST_INPUT=1` 时还需要 xdotool，用于验证浅色与深色主题的侧栏键盘焦点、端口按钮和剪贴板。请只在专用 Xvfb 显示上启用这一项。下列命令只在子 shell 中切换 XDG 目录。
+准备本地 Mihomo 和空的临时 XDG 目录后，使用下方相同的环境变量运行 `./build/tests --geo-online`，可验证从 GitHub 下载四份 Geo 数据、按需复用缓存及两种 GeoIP 模式。离线复测可改用 `./build/tests --geo /path/to/mirror`，镜像目录应包含表中四份上游原名文件及各自的 `.sha256sum`。每次测试使用单独的空目录，避免写入实际账号配置。
+
+需准备本地 Mihomo 或联网下载内核。窗口测试需要 xvfb、xauth、dbus-run-session 和中文字体。设置 `FREECAT_TEST_INPUT=1` 时还需要 xdotool，用于验证浅色与深色主题的侧栏键盘焦点、端口按钮和剪贴板。请只在专用 Xvfb 显示上启用这一项。下列命令只在子 shell 中切换 XDG 目录。
 
 ```sh
 make tests ui-check

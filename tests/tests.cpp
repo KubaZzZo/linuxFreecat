@@ -85,6 +85,21 @@ rules: ["MATCH,Test"]
 allow-lan: true
 external-controller: 0.0.0.0:4444
 )";
+  auto geoFor = [](const string &body) {
+    Catalog catalog;
+    runtimeYaml("proxies: [{name: Local, type: direct}]\n" + body, Options{}, "test", {}, &catalog);
+    return catalog.geo;
+  };
+  assert(geoFor("rules: ['GEOIP,LAN,DIRECT','MATCH,DIRECT']").empty());
+  assert(geoFor("rules: ['geoip , CN , DIRECT']").count("geoip.metadb"));
+  assert(geoFor("geodata-mode: True\nrules: ['SRC-GEOIP,CN,DIRECT']") == set<string>{"geoip.dat"});
+  assert(geoFor("rules: ['AND,((IP-ASN,123),(GEOSITE,cn)),DIRECT']") ==
+         set<string>({"GeoLite2-ASN.mmdb", "geosite.dat"}));
+  assert(geoFor("dns: {nameserver-policy: {'geosite:cn': system}}").count("geosite.dat"));
+  assert(geoFor("dns: {fallback: [system]}").count("geoip.metadb"));
+  assert(geoFor("dns: {fallback: [system], fallback-filter: {geoip: false}}").empty());
+  assert(geoFor("rule-providers: {a: {type: inline, payload: ['IP-ASN,123']}}")
+             .count("GeoLite2-ASN.mmdb"));
   assert(Client::notice(R"({"version":"3.1.0"})", "3.1.0").empty());
   assert(
       Client::notice(
@@ -471,6 +486,47 @@ proxies:
     fs::create_directories(data);
     if (fs::exists(data / "settings.json") || fs::exists(data / "auth.json"))
       return 2;
+    bool onlineGeo = argc == 2 && string(argv[1]) == "--geo-online";
+    if (onlineGeo || (argc == 3 && string(argv[1]) == "--geo")) {
+      fs::path mirror = onlineGeo ? "" : argv[2];
+      Client c;
+      for (auto &[remote, local] : geoNames) assert(!fs::exists(data / local));
+      c.apply(o, sample);
+      for (auto &[remote, local] : geoNames) assert(!fs::exists(data / local));
+      auto get = [&](string url) {
+        assert(url.rfind(geoUrl, 0) == 0);
+        auto name = url.substr(geoUrl.size());
+        assert(name.find('/') == string::npos);
+        return readFile(mirror / name);
+      };
+      string profile = "proxies: [{name: Local, type: direct}]\n"
+                       "rules: ['GEOSITE,cn,DIRECT','IP-ASN,13335,DIRECT','GEOIP,CN,DIRECT','MATCH,DIRECT']";
+      Catalog catalog;
+      runtimeYaml(profile, o, c.secret, {}, &catalog);
+      auto &needed = catalog.geo;
+      assert(needed.size() == 3 && !needed.count("geoip.dat"));
+      if (!onlineGeo) prepareGeo(data, needed, get);
+      c.apply(o, profile);
+      assert(!fs::exists(data / "GeoIP.dat"));
+      for (auto &name : needed) assert(fs::file_size(data / geoNames.at(name)) > 1024);
+      c.startSession();
+      assert(c.pid && c.api("/version"));
+      c.stop();
+      profile = "geodata-mode: true\n" + profile;
+      runtimeYaml(profile, o, c.secret, {}, &catalog);
+      if (!onlineGeo) prepareGeo(data, catalog.geo, get);
+      c.apply(o, profile);
+      assert(!c.missingGeo());
+      if (!onlineGeo)
+        for (auto &[remote, local] : geoNames)
+          assert(readFile(data / local) == readFile(mirror / remote));
+      c.startSession();
+      assert(c.pid && c.api("/version"));
+      c.stop();
+      cout << (onlineGeo ? "Geo download" : "Geo mirror")
+           << ", cache and both Mihomo GeoIP modes passed" << endl;
+      return 0;
+    }
     if (argc == 2 && string(argv[1]) == "--test-tun") {
       auto parent = getenv("FREECAT_PARENT_NET");
       if (!parent || fs::read_symlink("/proc/self/ns/net") == parent) return 2;
@@ -703,6 +759,30 @@ proxies:
            c.ua == "FreeCatTest" && c.options.port == 7890);
     auto fixture = dir / "updates";
     fs::create_directory(fixture);
+    {
+      string bytes(2048, 'g');
+      const set<string> required{"geosite.dat"};
+      auto dest = fixture / "GeoSite.dat";
+      save(dest, "partial");
+      for (bool offline : {true, false}) {
+        try {
+          prepareGeo(fixture, required, [&](string url) {
+            if (offline) throw Error("offline");
+            return url == geoUrl + "geosite.dat.sha256sum" ? sha(bytes) : string(2048, 'x');
+          });
+          assert(false);
+        } catch (const Error &e) {
+          assert(string(e.what()).find("GeoSite.dat") != string::npos);
+        }
+        assert(readFile(dest) == "partial");
+      }
+      prepareGeo(fixture, required, [&](string url) {
+        assert(url == geoUrl + "geosite.dat" || url == geoUrl + "geosite.dat.sha256sum");
+        return url == geoUrl + "geosite.dat" ? bytes : sha(bytes);
+      });
+      assert(readFile(dest) == bytes);
+      prepareGeo(fixture, required, [](string) -> string { throw Error("unexpected request"); });
+    }
     for (auto &[remote, file] : geoNames)
       save(fixture / file, "old");
     auto get = [](string url) {

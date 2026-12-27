@@ -77,6 +77,22 @@ void verified(fs::path dest, const string &bytes, const string &hash) {
     throw Error("校验失败 · " + dest.filename().string());
   save(dest, bytes);
 }
+// Only required files block startup. The UI fills the rest after connection.
+void prepareGeo(const fs::path &dir, const set<string> &required, const Fetch &get) {
+  for (auto &name : required) {
+    auto dest = dir / geoNames.at(name);
+    if (fs::is_regular_file(dest) && fs::file_size(dest) > 1024)
+      continue;
+    try {
+      auto hash = digest(get(geoUrl + name + ".sha256sum"));
+      auto bytes = get(geoUrl + name);
+      if (bytes.size() <= 1024) throw Error("文件不完整");
+      verified(dest, bytes, hash);
+    } catch (const Error &e) {
+      throw Error("下载规则库 " + dest.filename().string() + " 失败 · " + e.what());
+    }
+  }
+}
 // The staging directory shares a filesystem with the active components.
 void commitFiles(fs::path dir, fs::path stage, vector<string> files) {
   vector<string> done;
