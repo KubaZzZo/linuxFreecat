@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 arch=$(dpkg --print-architecture)
-version=2.3.3
+version=2.4.0
 dir="dist/$version"
 mkdir -p "$dir"
 out="$dir/freecat_${version}_${arch}.deb"

@@ -45,6 +45,8 @@ string themeCSS(bool dark) {
  .mono,spinbutton,spinbutton entry,textview text {font-family:"DejaVu Sans Mono","Noto Sans Mono CJK SC","Noto Sans CJK SC",monospace;font-feature-settings:"tnum";}
  .card,.tile {background:@surface;border:1px solid @line;border-radius:12px;padding:12px 16px;}
  .tile {padding:9px 10px;}
+ .overview .card {padding:7px 16px;}
+ .exit-row button {min-height:22px;padding:1px 7px;font-size:13px;}
  .route-strip {background:@tint;color:@ink;border:1px solid alpha(@accent,0.24);border-radius:12px;padding:10px 14px;}
  .route-strip .sub {color:@accent;}
  .history {padding:16px;}

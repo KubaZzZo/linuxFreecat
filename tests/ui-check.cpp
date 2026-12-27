@@ -100,6 +100,17 @@ int main(int argc, char **argv) {
     w.render();
   }
   assert(app_indicator_get_menu(w.indicator));
+  if (w.connected()) {
+    w.lastExit = {"通过", "失败"};
+    w.displayConnection();
+    assert(string(gtk_label_get_text(GTK_LABEL(w.kernel))).find("部分出站异常") != string::npos);
+    assert(gtk_widget_get_visible(w.exitDiagnose) && !gtk_widget_get_visible(w.exitPick));
+    w.lastExit = {"通过", "通过"};
+    w.displayConnection();
+    assert(!gtk_widget_get_visible(w.exitDiagnose));
+    gtk_button_clicked(GTK_BUTTON(w.recheck));
+    assert(w.exitPending && !gtk_widget_get_sensitive(w.recheck));
+  }
   {
     auto originalSend = w.client.send;
     auto originalHost = w.client.host;
@@ -223,6 +234,11 @@ int main(int argc, char **argv) {
   assert(string(gtk_label_get_text(GTK_LABEL(w.routeName))) ==
          w.client.groups.at(selected(w.group)).current);
   assert(w.columns == 2);
+  auto mainNode = w.currentNode;
+  auto priorGroup = gtk_combo_box_get_active(GTK_COMBO_BOX(w.group));
+  gtk_combo_box_set_active(GTK_COMBO_BOX(w.group), priorGroup == 0 ? 1 : 0);
+  assert(w.currentNode == mainNode);
+  gtk_combo_box_set_active(GTK_COMBO_BOX(w.group), priorGroup);
   assert(!gtk_window_get_decorated(GTK_WINDOW(w.win)));
   auto settle = [] {
     for (int i = 0; i < 25; i++) {
@@ -249,6 +265,22 @@ int main(int argc, char **argv) {
   gtk_button_clicked(GTK_BUTTON(w.emptyAction));
   settle();
   assert(!w.nodeFilter && entry(w.search).empty());
+  auto clickStar = [&] {
+    auto tile = gtk_grid_get_child_at(GTK_GRID(w.grid), 0, 0);
+    auto children = gtk_container_get_children(GTK_CONTAINER(tile));
+    gtk_button_clicked(GTK_BUTTON(g_list_nth_data(children, 1)));
+    g_list_free(children);
+  };
+  clickStar();
+  assert(w.client.favorites.size() == 1);
+  gtk_button_clicked(GTK_BUTTON(w.nodeFilters[4]));
+  assert(!gtk_widget_get_visible(w.empty));
+  clickStar();
+  assert(w.client.favorites.empty() && gtk_widget_get_visible(w.empty));
+  w.client.recentNodes = {w.client.memberId("Local")};
+  gtk_button_clicked(GTK_BUTTON(w.nodeFilters[5]));
+  assert(!gtk_widget_get_sensitive(w.sortBy) && !gtk_widget_get_visible(w.empty));
+  gtk_button_clicked(GTK_BUTTON(w.nodeFilters[0]));
   gtk_combo_box_set_active(GTK_COMBO_BOX(w.sortBy), 1);
   assert(!gtk_widget_get_visible(w.empty));
   auto reusedNode = gtk_grid_get_child_at(GTK_GRID(w.grid), 0, 0);
@@ -304,6 +336,23 @@ int main(int argc, char **argv) {
   w.render();
   assert(gtk_widget_get_visible(w.routeAction) &&
          string(gtk_button_get_label(GTK_BUTTON(w.routeAction))) == "重新优选");
+  if (w.connected()) {
+    auto original = w.lastExit;
+    w.lastExit = {"连接超时", "连接超时"};
+    w.displayConnection();
+    assert(gtk_widget_get_visible(w.exitPick) && gtk_widget_get_visible(w.exitDiagnose));
+    assert(string(gtk_menu_item_get_label(GTK_MENU_ITEM(w.trayState))).find("出站异常") != string::npos);
+    w.switchPage(0);
+    snapshot("failed-exit-check.png");
+    gtk_button_clicked(GTK_BUTTON(w.exitDiagnose));
+    assert(w.job.valid() && w.page == 0 && gtk_widget_get_visible(w.overviewDiagnosis));
+    while (w.job.valid()) gtk_main_iteration();
+    assert(string(gtk_label_get_text(GTK_LABEL(w.overviewDiagnosis))).find("混合端口") != string::npos);
+    snapshot("diagnostic-check.png");
+    gtk_widget_hide(w.overviewDiagnosis);
+    w.lastExit = original;
+    w.switchPage(1);
+  }
   w.client.matched.clear();
   w.client.options.trojanHosts.reset();
   w.render();
@@ -540,8 +589,19 @@ int main(int argc, char **argv) {
     cout << "Connection and tray disconnect passed" << endl;
   }
   // Simulate the desktop host attaching and disappearing on a headless display.
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(w.closeToTray), true);
+  assert(w.client.closeToTray);
+  gtk_window_close(GTK_WINDOW(w.win));
+  settle();
+  assert(!quitting && gtk_widget_get_visible(w.win));
+  w.present();
   g_signal_emit_by_name(w.indicator, APP_INDICATOR_SIGNAL_CONNECTION_CHANGED,
                         TRUE);
+  gtk_window_close(GTK_WINDOW(w.win));
+  settle();
+  assert(!quitting && !gtk_widget_get_visible(w.win));
+  w.present();
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(w.closeToTray), false);
   gtk_button_clicked(GTK_BUTTON(w.trayButton));
   assert(!gtk_widget_get_visible(w.win));
   settle();
@@ -595,7 +655,20 @@ int main(int argc, char **argv) {
   gtk_widget_show(w.diagnosis);
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(w.pause), true);
   gtk_entry_set_text(GTK_ENTRY(w.filter), "hidden event");
-  gtk_button_clicked(GTK_BUTTON(w.logout));
+  auto answerLogout = [&](int response) {
+    g_idle_add(+[](gpointer data) -> gboolean {
+      auto windows = gtk_window_list_toplevels();
+      for (auto p = windows; p; p = p->next)
+        if (GTK_IS_MESSAGE_DIALOG(p->data))
+          gtk_dialog_response(GTK_DIALOG(p->data), GPOINTER_TO_INT(data));
+      g_list_free(windows);
+      return G_SOURCE_REMOVE;
+    }, GINT_TO_POINTER(response));
+    gtk_button_clicked(GTK_BUTTON(w.logout));
+  };
+  answerLogout(GTK_RESPONSE_CANCEL);
+  assert(!w.client.jwt.empty() && !w.job.valid());
+  answerLogout(GTK_RESPONSE_OK);
   waitForJob();
   previousLog->append("old core event");
   w.tick();

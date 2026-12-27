@@ -654,6 +654,33 @@ proxies:
     { Client disabled; assert(!disabled.automatic()); }
     save(data / "settings.json", R"({"trusted_endpoint_version":"older"})");
     { Client changed; assert(!changed.automatic()); }
+    {
+      Client first;
+      first.options.mode = "rule";
+      first.groups["Main"] = {"Auto", {"Auto"}, true};
+      first.groups["Auto"] = {"Node A", {"Node A"}, false};
+      first.groups["GLOBAL"] = {"DIRECT", {"DIRECT"}, true};
+      assert(first.currentPath() == vector<string>({"Main", "Auto", "Node A"}));
+      first.groups["Auto"].current = "Main";
+      assert(first.currentPath().empty());
+      first.groups["Other"] = {"B", {"B"}, true};
+      assert(first.primaryGroup().empty());
+      first.options.mode = "global";
+      assert(first.currentPath() == vector<string>({"GLOBAL", "DIRECT"}));
+      first.options.mode = "direct";
+      assert(first.currentPath() == vector<string>({"DIRECT"}));
+      first.closeToTray = true;
+      first.recentNodes = {first.memberId("Node A")};
+      first.toggleFavorite("Node A");
+      assert(readFile(data / "settings.json").find("Node A") == string::npos);
+    }
+    {
+      Client restored;
+      assert(restored.closeToTray && restored.favorites.count(restored.memberId("Node A")));
+      assert(restored.recentNodes == vector<string>{restored.memberId("Node A")});
+      restored.logout();
+      assert(restored.recentNodes.empty() && restored.favorites.empty());
+    }
     save(
         data / "settings.json",
         R"({"custom_hosts":["https://test.example"],"subscribe_user_agent":"FreeCatTest","component_update_days":4,"unknown":42})");
@@ -796,7 +823,12 @@ proxies:
       assert(c.pid && !c.options.tun && !c.preferTun && readFile(c.run) == beforeTun);
     }
     cout << str(c.api("/version").get()) << endl;
+    c.chooseNode("Test", "Local");
+    c.chooseNode("Test", "DIRECT");
+    c.chooseNode("Test", "Local");
+    assert(c.recentNodes == vector<string>({c.memberId("Local"), c.memberId("DIRECT")}));
     c.select("Test", "DIRECT");
+    assert(c.recentNodes.front() == c.memberId("Local"));
     c.list();
     assert(c.groups.at("Test").current == "DIRECT");
     assert(c.automatic() && c.matched.empty());

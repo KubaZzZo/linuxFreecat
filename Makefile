@@ -30,5 +30,5 @@ build/freecat: src/freecat.cpp $(headers) | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< $(LDLIBS) -o $@
 
 build/ui-check: src/freecat.cpp
-build/tests build/ui-check build/subscription build/response-check: build/%: tests/%.cpp $(headers) | build
+build/tests build/ui-check build/subscription build/response-check build/wsl-check: build/%: tests/%.cpp $(headers) | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< $(LDLIBS) -o $@

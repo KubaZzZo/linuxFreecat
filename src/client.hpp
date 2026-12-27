@@ -98,6 +98,10 @@ struct Client {
   bool preferTun = false;
   bool autoConnect = false;
   bool closeOld = false;
+  bool closeToTray = false;
+  set<string> favorites;
+  vector<string> recentNodes;
+  static constexpr size_t recentLimit = 12;
   map<string, string> selections, memberIds;
   map<string, SwitchGuard> switchGuards;
   string selectionWarning;
@@ -131,6 +135,14 @@ struct Client {
     for (const auto &[group, member] : selections)
       json_object_object_add(saved, group.c_str(), json_object_new_string(member.c_str()));
     json_object_object_add(j, "selected_map", saved);
+    json_object_object_add(j, "close_to_tray", json_object_new_boolean(closeToTray));
+    auto saveIds = [&](const char *key, const auto &ids) {
+      auto array = json_object_new_array();
+      for (const auto &id : ids) json_object_array_add(array, json_object_new_string(id.c_str()));
+      json_object_object_add(j, key, array);
+    };
+    saveIds("favorites", favorites);
+    saveIds("recent_nodes", recentNodes);
     json_object_object_add(j, "close_old_connections", json_object_new_boolean(closeOld));
     if (!externalSnapshot)
       json_object_object_add(j, "trusted_endpoint_version",
@@ -230,6 +242,21 @@ struct Client {
     if (id.size() == 64 && id.find_first_not_of("0123456789abcdef") == string::npos)
       options.provider = id;
     closeOld = num(j, "close_old_connections") == 1;
+    closeToTray = num(j, "close_to_tray") == 1;
+    auto loadIds = [&](const char *key, auto insert) {
+      auto array = field(j, key);
+      if (!json_object_is_type(array, json_type_array)) return;
+      for (size_t i = 0; i < json_object_array_length(array); ++i) {
+        auto id = str(json_object_array_get_idx(array, i));
+        if (id.size() == 64 && id.find_first_not_of("0123456789abcdef") == string::npos)
+          insert(id);
+      }
+    };
+    loadIds("favorites", [&](const string &id) { favorites.insert(id); });
+    loadIds("recent_nodes", [&](const string &id) {
+      if (recentNodes.size() < recentLimit && find(recentNodes.begin(), recentNodes.end(), id) == recentNodes.end())
+        recentNodes.push_back(id);
+    });
     auto saved = field(j, "selected_map");
     if (json_object_is_type(saved, json_type_object)) {
       json_object_object_foreach(saved, key, value) {
@@ -931,8 +958,22 @@ public:
       }
     }
   }
+  void toggleFavorite(const string &node) {
+    auto id = memberId(node);
+    bool added = favorites.insert(id).second;
+    if (!added) favorites.erase(id);
+    try { persist(); }
+    catch (...) {
+      if (added) favorites.erase(id);
+      else favorites.insert(id);
+      throw;
+    }
+  }
+  void chooseNode(const string &group, const string &node) {
+    select(group, node, false, false, false, true);
+  }
   void select(string group, string node, bool temporary = false, bool staging = false,
-              bool keepPreference = false) {
+              bool keepPreference = false, bool manual = false) {
     auto &g = groups.at(group);
     if (!g.selectable || find(g.names.begin(), g.names.end(), node) == g.names.end())
       throw Error("所选节点已不在手动策略组中");
@@ -951,7 +992,12 @@ public:
     if (g.current != node) throw Error("内核未确认节点选择，请刷新后重试");
     if (temporary || node == relayName) return;
     auto key = sha(group), id = memberId(node);
-    if (!keepPreference && selections[key] != id) {
+    if (manual) {
+      recentNodes.erase(remove(recentNodes.begin(), recentNodes.end(), id), recentNodes.end());
+      recentNodes.insert(recentNodes.begin(), id);
+      if (recentNodes.size() > recentLimit) recentNodes.resize(recentLimit);
+    }
+    if (!keepPreference && (manual || selections[key] != id)) {
       selections[key] = id;
       if (!staging) {
         try { persist(); }
@@ -1072,6 +1118,35 @@ public:
     }
     if (target.empty()) throw Error("没有匹配的手动策略组，请关闭自动选线并刷新订阅");
     return target;
+  }
+  string primaryGroup() const {
+    if (options.mode == "direct") return {};
+    if (options.mode == "global") return groups.count("GLOBAL") ? "GLOBAL" : "";
+    if (!relayGroup.empty()) return relayGroup;
+    if (!matched.empty()) {
+      try { return routeGroup(options.mode, matched); }
+      catch (const Error &) {}
+    }
+    string only;
+    for (const auto &[name, group] : groups) {
+      if (name == "GLOBAL" || !group.selectable) continue;
+      if (!only.empty()) return {};
+      only = name;
+    }
+    return only;
+  }
+  vector<string> currentPath() const {
+    if (options.mode == "direct") return {"DIRECT"};
+    auto name = primaryGroup();
+    vector<string> path;
+    set<string> visited;
+    while (!name.empty() && !subscriptionNotice(name) && visited.insert(name).second) {
+      path.push_back(name);
+      auto it = groups.find(name);
+      if (it == groups.end()) return path;
+      name = it->second.current;
+    }
+    return {};
   }
   static int routeDelay(const string &key, const string &name, int round, Network net) {
     return routeRequest(key, name, round, nullptr, net);
@@ -1416,7 +1491,7 @@ public:
       throw;
     }
   }
-  string diagnostics() {
+  string diagnostics(ExitChecks *exitResult = nullptr) {
     string report;
     auto check = [&](string title, auto test) {
       if (quitting)
@@ -1466,6 +1541,7 @@ public:
     });
     if (pid) {
       auto results = checkNetwork(options.port);
+      if (exitResult) *exitResult = results;
       report += "混合端口 · Google　" + results.first +
                 "\n混合端口 · Cloudflare　" + results.second + "\n";
       if (!relayGroup.empty() && groups.count(relayGroup) &&
@@ -1597,6 +1673,8 @@ public:
     planName.clear();
     matched.clear();
     selections.clear();
+    favorites.clear();
+    recentNodes.clear();
     memberIds.clear();
     switchGuards.clear();
     routeAttempts = {};
