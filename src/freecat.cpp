@@ -3,6 +3,7 @@
 #include "traffic.hpp"
 #include <cmath>
 #include <condition_variable>
+#include <utility>
 #include <libayatana-appindicator/app-indicator.h>
 using W = GtkWidget *;
 using Action = function<void()>;
@@ -248,6 +249,7 @@ struct Window {
     app_indicator_set_status(indicator, APP_INDICATOR_STATUS_ACTIVE);
   }
   ~Window() {
+    g_signal_handlers_disconnect_by_data(g_network_monitor_get_default(), this);
     if (indicator) {
       g_signal_handlers_disconnect_by_data(indicator, this);
       app_indicator_set_status(indicator, APP_INDICATOR_STATUS_PASSIVE);
@@ -283,12 +285,30 @@ struct Window {
   }
   Client client;
   ResumeDetector resume;
+  NetworkChange network;
+  bool offline = false;
   Reconnect reconnect;
   RouteWatch watch;
   future<int> routeTest;
   bool staleRouteTest = false, recovering = false;
   static long long monotonicSeconds() { return g_get_monotonic_time() / G_USEC_PER_SEC; }
   void monitorRoute(long long now) {
+    if (network.poll(now)) {
+      staleRouteTest = true;
+      watch = {};
+      if (!offline && reconnect.pending()) reconnect.next = now;
+      if (client.pid && connected()) {
+        if (offline) {
+          log("网络暂时不可用，等待恢复", "WARN");
+        } else {
+          log("网络已变化，重新检查出站和当前线路");
+          checkConnection();
+          watch.track(client.watchedNode(), client.generation, now);
+          watch.next = now;
+        }
+      }
+    }
+    if (network.due || offline) return;
     if (reconnect.pending()) {
       if (client.pid || client.jwt.empty() || !client.automatic() ||
           client.options.mode == "direct" || !client.relayGroup.empty()) {
@@ -313,13 +333,19 @@ struct Window {
     if (routeTest.valid()) {
       if (routeTest.wait_for(0ms) != future_status::ready) return;
       int delay = 0;
-      try { delay = routeTest.get(); }
+      bool measured = false;
+      try { delay = routeTest.get(); measured = true; }
       catch (const Error &) { /* Confirm a controller failure on the next probe. */ }
       if (staleRouteTest || node.empty()) return;
-      client.delays[node] = delay;
+      if (measured) {
+        Client::Measurements sample{{node, delay}};
+        sample.targets[watch.confirming ? 1 : 0][node] = delay;
+        client.recordDelays(sample);
+        resizePending = true;
+      }
       if (watch.result(delay > 0, now)) {
         recovering = true;
-        work("节点连续两次检测失败，重新选线", [this] { client.autoPick(true); });
+        work("节点连续两次检测失败，重新选线", [this] { client.autoPick(true, true); });
       } else if (!delay)
         log("节点检测失败，10 秒后更换测速地址复查", "WARN");
       return;
@@ -327,7 +353,7 @@ struct Window {
     if (node.empty() || testing.valid() || now < watch.next) return;
     staleRouteTest = false;
     routeTest = async(launch::async, Client::routeDelay, client.secret, node,
-                      watch.confirming ? 1 : 0);
+                      watch.confirming ? 1 : 0, client.options.net);
   }
   W atLogin, autoConnect, diagnose, diagnosis;
   W relayBox, relayButton, exitStatus, autoRoute, retryRoute;
@@ -376,10 +402,13 @@ struct Window {
       refreshBtn, power, system, tun, cap, portBtn, current, ping, modeTag,
       kernel, up, down;
   W group, search, sortBy, grid, batch, empty, emptyAction, emptyText;
+  W routeStrip, routeName, routeLatency, routeAction, filters, nodeScroll;
+  W nodeFilters[4], chooseNode;
+  int nodeFilter = 0;
   W theme, port, lan, cos, hosts, agent, capDetail, autoUpdate, tunPreference;
   W logView, filter, level, pause, logScroll;
-  W nav[4], modes[3];
-  string pages[4] = {"概览", "节点", "设置", "日志"};
+  W nav[5], modes[3], closeOldToggle;
+  string pages[5] = {"概览", "节点", "设置", "日志", "连接"};
   string ids[3] = {"rule", "global", "direct"},
          modeNames[3] = {"规则", "全局", "直连"};
   int page = 0, columns = 2;
@@ -485,6 +514,7 @@ struct Window {
     for (auto w :
          {login, panel, logout, power, quick, trayConnect,
           gtk_stack_get_child_by_name(GTK_STACK(stack), pages[1].c_str()),
+          gtk_stack_get_child_by_name(GTK_STACK(stack), pages[4].c_str()),
           gtk_stack_get_child_by_name(GTK_STACK(stack), pages[2].c_str())})
       gtk_widget_set_sensitive(w, !active);
   }
@@ -506,8 +536,10 @@ struct Window {
   }
   void switchPage(int p) {
     page = p;
-    for (int i = 0; i < 4; i++)
+    for (int i = 0; i < 5; i++)
       mark(nav[i], "active", i == page);
+    if (p == 3 && !checked(pause)) showLogs();
+    if (p == 4) nextConnections = 0;
     caption(title, pages[p]);
     if (p == 1 && !job.valid())
       showNodes();
@@ -585,19 +617,14 @@ struct Window {
           fs::exists(client.data / "managed.sha256") ? "" : findBin("mihomo");
     if (path.empty())
       path = client.data / "mihomo";
-    capable = false;
-    try {
-      capable = command({"getcap", path}).find("cap_net_admin") != string::npos;
-    } catch (...) {
-    }
+    auto problem = client.tunProblem(path);
+    capable = problem.empty();
     caption(cap, !capable                           ? "需要授权 ›"
                  : client.pid && client.options.tun ? "运行中"
                  : client.preferTun                 ? "下次连接启用"
                                                     : "已授权");
     tone(cap, capable ? "good" : "warn");
-    caption(capDetail, (capable ? "已授予 cap_net_admin · "
-                                : "请管理员为可信内核授予 cap_net_admin · ") +
-                           path);
+    caption(capDetail, (capable ? "已授予 cap_net_admin" : problem) + " · " + path);
     gtk_widget_set_tooltip_text(capDetail, path.c_str());
   }
   void signIn() {
@@ -624,9 +651,10 @@ struct Window {
         client.connectPreferred();
     });
   }
-  int latency(string n) {
+  int latency(const string &n) {
     auto &d = client.delays;
-    return d.count(n) ? d.at(n) : -1;
+    auto it = d.find(n);
+    return it == d.end() ? -1 : it->second;
   }
   future<Client::Measurements> testing;
   unsigned long testGeneration = 0;
@@ -645,12 +673,12 @@ struct Window {
     testGroup = groupName;
     ignoreHistory = history.valid();
     testing =
-        async(launch::async, [groupName, n, members, key = client.secret] {
+        async(launch::async, [groupName, n, members, key = client.secret, net = client.options.net] {
           return Client::probeDelay(groupName, n, members, [&](string path) {
             return parse(
                 request(local + path, "GET", "", "Authorization: Bearer " + key)
                     .data);
-          });
+          }, net);
         });
     toast(n.empty() ? "整组测速中…" : "节点测速中…");
     resizePending = true;
@@ -662,10 +690,8 @@ struct Window {
       auto results = testing.get();
       if (client.pid && testGeneration == client.generation) {
         int ok = 0;
-        for (auto &[name, value] : results) {
-          client.delays[name] = value;
-          ok += value > 0;
-        }
+        client.recordDelays(results);
+        for (auto &[name, value] : results) ok += value > 0;
         if (testNode.empty()) {
           toast("整组测速完成 · " + to_string(ok) + " / " +
                     to_string(results.size()) + " 个可用",
@@ -707,6 +733,67 @@ struct Window {
   }
   bool resizePending = false;
   W placeholders = nullptr;
+  void showHistory(string name) {
+    if (job.valid()) return;
+    auto samples = client.quality.recent(name, time(nullptr));
+    if (samples.empty()) return;
+    auto stats = RouteHistory::summarize(samples);
+    auto dlg = gtk_dialog_new_with_buttons("延迟记录", GTK_WINDOW(win),
+        GtkDialogFlags(GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT),
+        "关闭", GTK_RESPONSE_CLOSE, nullptr);
+    gtk_window_set_default_size(GTK_WINDOW(dlg), 510, 505);
+    auto body = style(add(gtk_dialog_get_content_area(GTK_DIALOG(dlg)),
+                          box(nullptr, false, 10), true), "history");
+    auto head = box(body, true);
+    auto title = style(label(head, name, true), "sub");
+    gtk_widget_set_tooltip_text(title, name.c_str());
+    style(fixed(head, to_string(stats.score) + " 分"), "accent");
+    string summary = "成功 " + to_string(stats.successes) + " / " + to_string(samples.size());
+    if (stats.successes) summary += "    平均 " + delayText(stats.average);
+    if (stats.successes > 1) summary += "    波动 " + to_string(stats.jitter) + " ms";
+    label(body, summary);
+    for (int i : {0, 1}) {
+      auto series = client.quality.recent(name, time(nullptr), i);
+      auto byUrl = RouteHistory::summarize(series);
+      string detail = client.options.net.url(i);
+      if (series.empty()) detail += "    暂无记录";
+      else {
+        detail += "    " + to_string(byUrl.score) + " 分    成功 " +
+                  to_string(byUrl.successes) + " / " + to_string(series.size());
+        if (byUrl.successes) detail += "    平均 " + delayText(byUrl.average);
+      }
+      style(label(body, detail), "small");
+    }
+    style(label(body, "最近 7 天 · 最多 20 次 · 新记录在上方"), "small");
+    auto scroll = add(body, gtk_scrolled_window_new(nullptr, nullptr), true);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    auto rows = box(nullptr, false, 9);
+    gtk_widget_set_margin_end(rows, 12);
+    gtk_container_add(GTK_CONTAINER(scroll), rows);
+    int peak = 100;
+    for (auto s : samples) peak = max(peak, s.ms);
+    for (auto it = samples.rbegin(); it != samples.rend(); ++it) {
+      auto row = box(rows, true, 12);
+      style(fixed(row, dateText(it->at, "%m-%d %H:%M:%S")), "mono");
+      auto bar = add(row, gtk_progress_bar_new(), true);
+      gtk_widget_set_valign(bar, GTK_ALIGN_CENTER);
+      gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(bar), max(0, it->ms) / double(peak));
+      auto value = style(fixed(row, delayText(it->ms)), "mono");
+      gtk_widget_set_size_request(value, 82, -1);
+      gtk_label_set_xalign(GTK_LABEL(value), 1);
+      tone(value, quality(it->ms));
+    }
+    style(label(body, "评分按成功率 50%、延迟 35%、波动 15% 计算"), "small");
+    gtk_widget_show_all(dlg);
+    gtk_dialog_run(GTK_DIALOG(dlg));
+    gtk_widget_destroy(dlg);
+  }
+  void resetNodes(int start = 0) {
+    offset = start;
+    auto scroll = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(nodeScroll));
+    gtk_adjustment_set_value(scroll, 0);
+    showNodes();
+  }
   void showNodes() {
     if (job.valid())
       return;
@@ -719,14 +806,64 @@ struct Window {
     g_list_free(kids);
     string g = selected(group), query = fold(entry(search));
     auto it = client.groups.find(g);
+    bool hasGroup = it != client.groups.end();
+    gtk_widget_set_visible(routeStrip, hasGroup);
+    gtk_widget_set_visible(filters, hasGroup);
     vector<string> names;
-    if (it != client.groups.end())
-      for (auto &n : it->second.names)
-        if (fold(n).find(query) != string::npos)
-          names.push_back(n);
-    if (checked(sortBy))
+    int counts[4]{};
+    if (hasGroup) {
+      auto &active = it->second.current;
+      caption(routeName, active.empty() ? "尚未选择" : active);
+      gtk_widget_set_tooltip_text(routeName, active.c_str());
+      int ms = latency(active);
+      caption(routeLatency, delayText(ms));
+      tone(routeLatency, quality(ms));
+      gtk_widget_set_visible(routeLatency, !active.empty());
+      bool automatic = client.automatic();
+      bool eligible = false;
+      if (automatic && client.options.mode != "direct" && client.relayGroup.empty()) {
+        try { eligible = client.routeGroup(client.options.mode, client.matched) == g; }
+        catch (const Error &) {} // Cannot pick an ambiguous selector.
+      }
+      gtk_button_set_label(GTK_BUTTON(routeAction), eligible ? "重新优选" : "启用自动选线");
+      gtk_widget_set_visible(routeAction, eligible || (!automatic && !client.externalSnapshot &&
+          client.relayGroup.empty() && client.options.mode != "direct" && it->second.selectable));
+      gtk_widget_set_sensitive(routeAction, !testing.valid());
+      for (auto &n : it->second.names) {
+        if (!query.empty() && fold(n).find(query) == string::npos) continue;
+        int delay = latency(n);
+        int category = delay > 0 ? 1 : delay == -1 ? 2 : 3;
+        ++counts[0];
+        ++counts[category];
+        if (!nodeFilter || category == nodeFilter) names.push_back(n);
+      }
+      const char *labels[] = {"全部", "可用", "未测", "失败"};
+      for (int i = 0; i < 4; ++i) {
+        string text = string(labels[i]) + "  " + to_string(counts[i]);
+        gtk_button_set_label(GTK_BUTTON(nodeFilters[i]), text.c_str());
+        mark(nodeFilters[i], "active", i == nodeFilter);
+      }
+    }
+    int sort = gtk_combo_box_get_active(GTK_COMBO_BOX(sortBy));
+    auto now = time(nullptr);
+    map<string, pair<bool, int>> scores;
+    auto score = [&](const string &n) {
+      auto [it, fresh] = scores.try_emplace(n);
+      if (fresh) {
+        auto samples = client.quality.recent(n, now);
+        int last = latency(n);
+        if (last == -1 && !samples.empty()) last = samples.back().ms;
+        it->second = {last > 0 || last == -1, RouteHistory::summarize(samples).score};
+      }
+      return it->second;
+    };
+    if (sort == 2)
+      stable_sort(names.begin(), names.end(), [&](const auto &a, const auto &b) {
+        return score(a) > score(b);
+      });
+    else if (sort == 1)
       stable_sort(names.begin(), names.end(), [this](auto &a, auto &b) {
-        auto rank = [this](string n) {
+        auto rank = [this](const string &n) {
           int d = latency(n);
           return d > 0 ? d : INT_MAX;
         };
@@ -742,6 +879,7 @@ struct Window {
                            to_string(min(count, offset + perPage)) + " / " +
                            to_string(count));
     gtk_widget_set_visible(empty, names.empty());
+    gtk_widget_set_visible(nodeScroll, !names.empty());
     gtk_widget_set_sensitive(batch,
                              it != client.groups.end() && !testing.valid());
     gtk_button_set_label(GTK_BUTTON(batch),
@@ -753,10 +891,12 @@ struct Window {
       bool auth = !client.jwt.empty();
       caption(emptyText, !auth           ? "登录后同步节点"
                          : !client.pid   ? "启动内核后查看策略组"
+                         : nodeFilter    ? "当前筛选下没有节点"
                          : query.empty() ? "订阅中暂无节点"
                                          : "没有匹配的节点");
       gtk_button_set_label(GTK_BUTTON(emptyAction), !auth         ? "前往登录"
                                                     : !client.pid ? "启动内核"
+                                                    : nodeFilter  ? "查看全部"
                                                     : query.empty()
                                                         ? "刷新订阅"
                                                         : "清除搜索");
@@ -772,6 +912,7 @@ struct Window {
       auto b = box(nullptr, false, 4);
       gtk_container_add(GTK_CONTAINER(select), b);
       auto title = style(label(b, (active ? "✓  " : "") + n), "sub");
+      if (active) style(title, "accent");
       gtk_label_set_max_width_chars(GTK_LABEL(title), 16);
       gtk_widget_set_tooltip_text(select, n.c_str());
       auto proto = client.protocols[n];
@@ -786,8 +927,10 @@ struct Window {
         work("切换节点", [this, g, n] { client.select(g, n); });
       });
       int d = latency(n);
+      auto metrics = box(tile, false, 0);
+      gtk_widget_set_valign(metrics, GTK_ALIGN_CENTER);
       auto test =
-          style(button(tile, delayText(d).c_str(), [this, n] { measure(n); }),
+          style(button(metrics, delayText(d).c_str(), [this, n] { measure(n); }),
                 "mono");
       gtk_widget_set_sensitive(test, !testing.valid());
       if (testing.valid() &&
@@ -796,6 +939,13 @@ struct Window {
       style(test, "pill");
       tone(test, quality(d));
       gtk_widget_set_valign(test, GTK_ALIGN_CENTER);
+      int points = score(n).second;
+      if (points >= 0) {
+        string text = to_string(points) + " 分 ›";
+        auto details = style(button(metrics, text.c_str(), [this, n] { showHistory(n); }), "flat");
+        style(details, "score");
+        gtk_widget_set_tooltip_text(details, "查看质量评分与历史延迟");
+      }
       gtk_grid_attach(GTK_GRID(grid), tile, i % columns, i / columns, 1, 1);
       i++;
     }
@@ -807,6 +957,12 @@ struct Window {
     gtk_widget_hide(pager);
     auto &c = client;
     bool auth = !c.jwt.empty();
+    if (!c.pid && !available.empty()) {
+      available.clear();
+      choices(providerList, {"启动内核后读取节点和规则提供者"}, "");
+    }
+    if (!auth && !entry(connectionSearch).empty())
+      gtk_entry_set_text(GTK_ENTRY(connectionSearch), "");
     if (c.pid || !auth || !c.automatic() || c.options.mode == "direct")
       reconnect = {};
     showServices(auth);
@@ -832,7 +988,7 @@ struct Window {
         ? "重新优选（匹配 " + to_string(c.matched.size()) + "）" : "重新优选";
     gtk_button_set_label(GTK_BUTTON(retryRoute), retry.c_str());
     gtk_widget_set_sensitive(autoRoute, !c.externalSnapshot && c.relayGroup.empty());
-    gtk_widget_set_sensitive(retryRoute, c.automatic() && c.pid &&
+    gtk_widget_set_sensitive(retryRoute, c.automatic() && c.pid && !c.matched.empty() &&
                              c.options.mode != "direct" && c.relayGroup.empty());
     gtk_button_set_label(GTK_BUTTON(relayButton),
                          c.relayGroup.empty() ? "临时启用" : "恢复订阅线路");
@@ -850,8 +1006,12 @@ struct Window {
         c.planName.empty() ? c.email : c.planName + " · " + c.email;
     caption(account, identity);
     gtk_widget_set_tooltip_text(account, identity.c_str());
-    caption(kernel, c.pid ? "●  内核运行中" : "●  内核已停止");
-    tone(kernel, c.pid ? "good" : "bad");
+    caption(kernel, reconnect.pending() ? "●  等待重连"
+                    : !c.pid ? "●  内核已停止"
+                    : c.options.tun && c.desktop.active ? "●  TUN + 系统代理"
+                    : c.options.tun ? "●  TUN 已开启"
+                    : c.desktop.active ? "●  系统代理已开启" : "●  内核运行中");
+    tone(kernel, reconnect.pending() ? "warn" : c.pid ? "good" : "");
     if (!c.pid) {
       caption(up, "↑  -- KiB/s");
       caption(down, "↓  -- KiB/s");
@@ -861,6 +1021,7 @@ struct Window {
     switchState(system, c.desktop.active);
     switchState(tun, c.pid && c.options.tun);
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(tunPreference), c.preferTun);
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(closeOldToggle), c.closeOld);
     gtk_widget_set_sensitive(system, c.pid || c.desktop.active);
     gtk_widget_set_sensitive(tun, fs::exists(c.raw));
     permissions();
@@ -963,6 +1124,12 @@ struct Window {
     });
   }
   void tick() {
+    auto lines = client.coreLog->take();
+    for (auto &line : lines) {
+      logs.push_back({"内核", dateText(time(nullptr), "%H:%M:%S") + "  内核  " + line});
+      if (logs.size() > 500) logs.erase(logs.begin());
+    }
+    if (!lines.empty() && !checked(pause) && page == 3) showLogs();
     if (clearAt && time(nullptr) > clearAt) {
       caption(status, "");
       gtk_widget_set_tooltip_text(status, nullptr);
@@ -978,11 +1145,17 @@ struct Window {
         return;
       try {
         job.get();
+        if (operation.find("提供者") != string::npos) {
+          vector<string> labels;
+          for (auto &item : available) labels.push_back(item.title);
+          if (labels.empty()) labels.push_back("没有外部提供者");
+          choices(providerList, labels, "");
+        }
         if (connected() &&
             (exitGeneration != client.generation ||
              exitMode != client.options.mode ||
              !gtk_widget_get_visible(exitStatus) || operation == "切换节点" ||
-             operation == "开启系统代理" || recovering))
+             operation == "开启系统代理" || operation == "测速并选择节点" || recovering))
           checkConnection();
         if (onResult)
           onResult(serviceResult.get());
@@ -991,10 +1164,22 @@ struct Window {
           gtk_widget_show(diagnosis);
           diagnosticResult.clear();
         }
-        toast(operation + "完成");
+        if (!client.selectionWarning.empty()) {
+          toast(exchange(client.selectionWarning, {}), "WARN");
+        } else if (operation == "测速并选择节点") {
+          auto target = client.routeGroup(client.options.mode, client.matched);
+          auto ms = latency(client.groups.at(target).current);
+          toast("已完成优选 · 节点延迟 " + delayText(ms));
+        } else
+          toast(operation + "完成");
       } catch (exception &e) {
         string m = e.what();
-        if (m == "请求失败 · HTTP 567")
+        auto transport = dynamic_cast<const TransportError *>(&e);
+        if (transport && transport->code == CURLE_OPERATION_TIMEDOUT && phase == 2)
+          m = "登录请求超时，未重复提交。请重新选择网关后再登录";
+        else if (transport && transport->code == CURLE_OPERATION_TIMEDOUT && phase == 3)
+          m = "登录成功，订阅同步超时，请刷新订阅";
+        else if (m == "请求失败 · HTTP 567")
           m = "网关限制了本次访问（567），请联系服务商";
         else if (m.find("401") != string::npos || m.find("422") != string::npos)
           m = phase == 2 ? "请检查邮箱和密码"
@@ -1038,6 +1223,7 @@ struct Window {
     try {
       finishTest();
       finishConnectionCheck();
+      pollConnections();
       if (upstream.valid() && upstream.wait_for(0ms) == future_status::ready) {
         services = upstream.get();
         showServices(!client.jwt.empty());
@@ -1153,6 +1339,11 @@ struct Window {
     style(button(footer, "重选网关",
                  [this] { work("探测网关", [this] { client.discover(); }); }),
           "flat");
+    auto backup = button(login, "尝试备用网关", [this] {
+      work("检测备用网关", [this] { client.tryBackupGateway(); });
+    });
+    gtk_widget_set_tooltip_text(backup,
+        "跳过网关列表下载，只检测公开接口。请核对显示的网关域名后再登录。");
     panel = box(p);
     auto c = card(panel), r = box(c, true, 12);
     auto cell = [&](string name) {
@@ -1167,7 +1358,7 @@ struct Window {
       if (!drawing && !job.valid())
         work(client.desktop.active ? "关闭系统代理" : "开启系统代理", [this] {
           if (!client.desktop.active) client.autoPick();
-          client.desktop.set(client.desktop.active ? 0 : client.options.port);
+          client.desktop.set(client.desktop.active ? 0 : client.options.port, client.options.net.list("bypass"));
         });
     });
     auto b = cell("TUN 模式");
@@ -1200,6 +1391,14 @@ struct Window {
     auto info = add(r, box(nullptr, false, 6), true);
     style(label(info, "当前节点"), "small");
     current = style(label(info, ""), "sub");
+    chooseNode = button(r, "选节点", [this] {
+      if (job.valid()) return;
+      auto global = client.groups.find("GLOBAL");
+      if (client.options.mode == "global" && global != client.groups.end())
+        gtk_combo_box_set_active(GTK_COMBO_BOX(group), distance(client.groups.begin(), global));
+      switchPage(1);
+    });
+    gtk_widget_set_valign(chooseNode, GTK_ALIGN_CENTER);
     ping = style(
         button(r, "测速",
                [this] { measure(gtk_label_get_text(GTK_LABEL(current))); }),
@@ -1240,7 +1439,16 @@ struct Window {
   W pager, earlier, later, pageLabel;
   int offset = 0;
   void proxies() {
-    auto p = pageBox(1), r = box(p, true, 8);
+    auto p = pageBox(1, false);
+    routeStrip = style(box(p, true, 12), "route-strip");
+    style(fixed(routeStrip, "当前节点"), "small");
+    routeName = style(label(routeStrip, "", true), "sub");
+    routeLatency = style(label(routeStrip, ""), "mono");
+    routeAction = style(button(routeStrip, "重新优选", [this] {
+      if (job.valid() || testing.valid()) return;
+      gtk_button_clicked(GTK_BUTTON(client.automatic() ? retryRoute : autoRoute));
+    }), "primary");
+    auto r = box(p, true, 8);
     group = add(r, gtk_combo_box_text_new(), true);
     auto cells = gtk_cell_layout_get_cells(GTK_CELL_LAYOUT(group));
     if (cells)
@@ -1250,24 +1458,38 @@ struct Window {
     search = add(r, gtk_search_entry_new(), true);
     gtk_entry_set_placeholder_text(GTK_ENTRY(search), "搜索节点");
     gtk_entry_set_width_chars(GTK_ENTRY(search), 12);
-    sortBy = add(r, gtk_check_button_new_with_label("延迟排序"));
+    sortBy = add(r, gtk_combo_box_text_new());
+    choices(sortBy, {"默认顺序", "延迟优先", "评分优先"}, "默认顺序");
     batch = button(r, "整组测速", [this] { measure(""); });
+    filters = box(p, true, 6);
+    for (int i = 0; i < 4; ++i)
+      nodeFilters[i] = style(button(filters, "", [this, i] {
+        if (job.valid()) return;
+        nodeFilter = i;
+        resetNodes();
+      }), "flat");
     auto redraw = [this] {
       if (!drawing && !job.valid()) {
-        offset = 0;
-        showNodes();
+        resetNodes();
       }
     };
-    listen(group, "changed", redraw);
+    listen(group, "changed", [this, redraw] {
+      if (!drawing) nodeFilter = 0;
+      redraw();
+    });
     listen(search, "search-changed", redraw);
-    listen(sortBy, "toggled", redraw);
+    listen(sortBy, "changed", redraw);
     empty = card(p);
     emptyText = label(empty, "");
     gtk_label_set_xalign(GTK_LABEL(emptyText), 0.5);
     emptyAction = button(empty, "", [this] {
       if (client.jwt.empty() || !client.pid)
         powerAction();
-      else if (!entry(search).empty())
+      else if (nodeFilter) {
+        nodeFilter = 0;
+        gtk_entry_set_text(GTK_ENTRY(search), "");
+        resetNodes();
+      } else if (!entry(search).empty())
         gtk_entry_set_text(GTK_ENTRY(search), "");
       else
         refresh();
@@ -1282,17 +1504,21 @@ struct Window {
         style(label(tile, ""), "skeleton");
       }
     }
-    pager = box(p, true, 6);
+    pager = add(filters, box(nullptr, true, 6), true);
     pageLabel = style(label(pager, "", true), "mono");
     earlier = button(pager, "上一页", [this] {
-      offset = max(0, offset - 30);
-      showNodes();
+      resetNodes(max(0, offset - 30));
     });
     later = button(pager, "下一页", [this] {
-      offset += 30;
-      showNodes();
+      resetNodes(offset + 30);
     });
-    grid = add(p, gtk_grid_new());
+    nodeScroll = add(p, gtk_scrolled_window_new(nullptr, nullptr), true);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(nodeScroll),
+                                   GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    grid = gtk_grid_new();
+    gtk_widget_set_valign(grid, GTK_ALIGN_START);
+    gtk_widget_set_margin_end(grid, 8);
+    gtk_container_add(GTK_CONTAINER(nodeScroll), grid);
     gtk_grid_set_column_homogeneous(GTK_GRID(grid), true);
     gtk_grid_set_column_spacing(GTK_GRID(grid), 10);
     gtk_grid_set_row_spacing(GTK_GRID(grid), 10);
@@ -1337,6 +1563,7 @@ struct Window {
     json_object_object_add(j, "custom_hosts", json_object_get(arr.get()));
     try {
       client.preferred.clear();
+      client.lastLoginFailure.clear();
       client.persist();
       client.cos = url;
       client.ua = ua;
@@ -1509,6 +1736,83 @@ struct Window {
       }
     });
   }
+  bool approve(const char *message) {
+    auto dialog = gtk_message_dialog_new(GTK_WINDOW(win), GTK_DIALOG_MODAL,
+        GTK_MESSAGE_WARNING, GTK_BUTTONS_OK_CANCEL, "%s", message);
+    gtk_dialog_set_default_response(GTK_DIALOG(dialog), GTK_RESPONSE_CANCEL);
+    bool ok = gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_OK;
+    gtk_widget_destroy(dialog);
+    return ok;
+  }
+  map<string, W> advancedFields;
+  void advancedSettings(W parent) {
+    auto expander = add(parent, gtk_expander_new("高级网络 · DNS、TUN、测速与绕过"));
+    auto body = box(nullptr, false, 8);
+    gtk_container_add(GTK_CONTAINER(expander), body);
+    for (auto &f : Network::schema()) {
+      auto r = row(body, f.title, f.hint);
+      auto &widget = advancedFields[f.key];
+      auto current = client.options.net.get(f.key);
+      if (f.values.empty()) {
+        widget = input(r, "留空使用默认值", true);
+        gtk_entry_set_text(GTK_ENTRY(widget), current.c_str());
+      } else {
+        widget = add(r, gtk_combo_box_text_new());
+        auto items = f.values;
+        items.insert(items.begin(), "默认");
+        choices(widget, items, current);
+      }
+    }
+    auto actions = box(body, true, 8);
+    button(actions, "清空选项", [this] {
+      for (auto &[key, widget] : advancedFields)
+        if (GTK_IS_ENTRY(widget)) gtk_entry_set_text(GTK_ENTRY(widget), "");
+        else gtk_combo_box_set_active(GTK_COMBO_BOX(widget), 0);
+    });
+    button(actions, "应用高级网络", [this] {
+      Network net;
+      for (auto &[key, widget] : advancedFields) {
+        auto value = GTK_IS_ENTRY(widget) ? entry(widget) : selected(widget);
+        if (!value.empty() && value != "默认") net.values[key] = value;
+      }
+      work("应用高级网络", [this, net] { client.configureNetwork(net); });
+    });
+  }
+  W providerList;
+  vector<Client::Provider> available;
+  void providerSettings(W parent) {
+    providerList = add(parent, gtk_combo_box_text_new());
+    gtk_combo_box_set_popup_fixed_width(GTK_COMBO_BOX(providerList), true);
+    choices(providerList, {"启动内核后读取节点和规则提供者"}, "");
+    auto buttons = box(parent, true, 6);
+    button(buttons, "读取列表", [this] {
+      work("读取提供者", [this] { available = client.providers(); });
+    });
+    button(buttons, "更新所选", [this] {
+      auto i = gtk_combo_box_get_active(GTK_COMBO_BOX(providerList));
+      if (i < 0 || size_t(i) >= available.size()) return toast("请先读取提供者列表", "WARN");
+      work("更新提供者", [this, path = available[i].path] {
+        client.api(path, "PUT");
+        client.list();
+        available = client.providers();
+      });
+    });
+    button(buttons, "导入本地 YAML", [this] {
+      auto dialog = gtk_file_chooser_dialog_new("选择可信的 proxies 文件", GTK_WINDOW(win),
+          GTK_FILE_CHOOSER_ACTION_OPEN, "取消", GTK_RESPONSE_CANCEL, "导入", GTK_RESPONSE_ACCEPT, nullptr);
+      auto path = gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT ?
+        gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog)) : nullptr;
+      gtk_widget_destroy(dialog);
+      if (!path) return;
+      string file(path);
+      g_free(path);
+      work("导入本地提供者", [this, file] { client.importProvider(file); available = client.providers(); });
+    });
+    button(buttons, "停用本地", [this] {
+      work("停用本地提供者", [this] { client.importProvider(""); available = client.providers(); });
+    });
+    style(label(parent, "本地节点加入各手动策略组，停用后保留本地副本。"), "small");
+  }
   void settings() {
     auto p = pageBox(2);
     auto section = [&](string title) {
@@ -1563,7 +1867,9 @@ struct Window {
         }
       });
     style(label(c, "自动连接会在订阅同步成功后启用系统代理或 TUN。"), "small");
+    providerSettings(section("提供者管理"));
     c = section("网络与端口");
+    advancedSettings(c);
     auto r = row(c, "混合端口", "HTTP 与 SOCKS 共用端口");
     port =
         style(add(r, gtk_spin_button_new_with_range(1024, 65535, 1)), "mono");
@@ -1581,12 +1887,25 @@ struct Window {
     r = row(c, "TUN 权限", "需要 /dev/net/tun 和 cap_net_admin");
     button(r, "重新检测", [this] {
       permissions();
-      toast(capable ? "已授权" : "请管理员为受信任的 Mihomo 设置 cap_net_admin",
+      toast(capable ? "已授权" : gtk_label_get_text(GTK_LABEL(capDetail)),
             capable ? "INFO" : "WARN");
     });
     capDetail = style(label(c, ""), "small");
     tunPreference =
         add(c, gtk_check_button_new_with_label("一键连接优先使用 TUN"));
+    closeOldToggle = add(c, gtk_check_button_new_with_label("切换节点后关闭该策略组的旧连接"));
+    gtk_widget_set_tooltip_text(closeOldToggle, "可能中断下载和通话。仅清理切换前经过原节点的连接。");
+    listen(closeOldToggle, "toggled", [this] {
+      if (drawing || job.valid()) return;
+      bool previous = client.closeOld;
+      client.closeOld = checked(closeOldToggle);
+      try { client.persist(); }
+      catch (const exception &e) {
+        client.closeOld = previous;
+        render();
+        toast(e.what(), "ERROR");
+      }
+    });
     listen(tunPreference, "toggled", [this] {
       if (drawing || job.valid())
         return;
@@ -1627,8 +1946,15 @@ struct Window {
     gtk_widget_set_tooltip_text(
         diagnose,
         "检查网关、订阅和内核，并通过混合端口访问 Google 与 Cloudflare");
-    r = row(c, "自动选线", "连接后每分钟检测，连续两次失败自动换线");
+    r = row(c, "自动选线", "默认使用内置入口，连续两次失败自动换线");
     retryRoute = button(r, "重新优选", [this] {
+      if (job.valid()) return;
+      if (testing.valid()) {
+        toast("请等待当前测速完成", "WARN");
+        return;
+      }
+      gtk_button_set_label(GTK_BUTTON(routeAction), "优选中…");
+      gtk_button_set_label(GTK_BUTTON(retryRoute), "优选中…");
       work("测速并选择节点", [this] { client.autoPick(true); });
     });
     autoRoute = button(r, "启用自动选线", [this] {
@@ -1679,11 +2005,155 @@ struct Window {
     });
     updateStatus = style(label(c, ""), "small");
   }
+  W connectionRows, connectionSummary, connectionSearch, connectionPause,
+      connectionPrev, connectionNext, connectionCount;
+  ConnectionList activeConnections;
+  future<ConnectionList> loadingConnections;
+  unsigned long connectionGeneration = 0, loadingGeneration = 0;
+  long long nextConnections = 0;
+  int connectionOffset = 0;
+  map<string, string> rates;
+  double lastConnections = 0;
+  static string volume(int64_t bytes) {
+    if (bytes < 1024) return to_string(bytes) + " B";
+    if (bytes < 1048576) return to_string(bytes / 1024) + " KiB";
+    return amount(bytes);
+  }
+  void drawConnections() {
+    auto children = gtk_container_get_children(GTK_CONTAINER(connectionRows));
+    for (auto p = children; p; p = p->next) gtk_widget_destroy(GTK_WIDGET(p->data));
+    g_list_free(children);
+    auto query = fold(entry(connectionSearch));
+    vector<const Connection *> visible;
+    for (auto &item : activeConnections.rows)
+      if (query.empty() || fold(item.target).find(query) != string::npos)
+        visible.push_back(&item);
+    constexpr int chunk = 30;
+    int total = visible.size();
+    connectionOffset = min(connectionOffset, max(0, total - 1) / chunk * chunk);
+    gtk_widget_set_sensitive(connectionPrev, connectionOffset > 0);
+    gtk_widget_set_sensitive(connectionNext, connectionOffset + chunk < total);
+    caption(connectionCount, total ? to_string(connectionOffset + 1) + "–" +
+            to_string(min(total, connectionOffset + chunk)) + " / " + to_string(total) : "0");
+    if (!total) style(label(connectionRows, query.empty() ? "暂无活动连接" : "没有匹配的连接"), "small");
+    for (int i = connectionOffset; i < min(total, connectionOffset + chunk); ++i) {
+      const auto &item = *visible[i];
+      auto tile = style(box(connectionRows, true, 12), "tile");
+      auto details = add(tile, box(nullptr, false, 4), true);
+      auto target = style(label(details, item.target), "sub");
+      gtk_widget_set_tooltip_text(target, item.target.c_str());
+      string path = item.network;
+      for (auto it = item.chain.rbegin(); it != item.chain.rend(); ++it) path += "  ›  " + *it;
+      auto route = style(label(details, path), "small");
+      gtk_widget_set_tooltip_text(route, path.c_str());
+      auto stats = box(tile, false, 4);
+      style(fixed(stats, "↑ " + volume(item.up) + "    ↓ " + volume(item.down)), "mono");
+      style(fixed(stats, rates.count(item.id) ? rates.at(item.id) : "等待下一次采样"), "small");
+      auto close = button(tile, "关闭", [this, id = item.id, version = connectionGeneration] {
+        if (job.valid() || version != client.generation || !client.pid) return;
+        nextConnections = 0;
+        loadingGeneration = 0;
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(connectionPause), false);
+        work("关闭连接", [this, id] { client.closeConnection(id); });
+      });
+      gtk_widget_set_valign(close, GTK_ALIGN_CENTER);
+    }
+    gtk_widget_show_all(connectionRows);
+  }
+  void updateConnections(ConnectionList list, double now) {
+    map<string, const Connection *> previous;
+    for (auto &item : activeConnections.rows) previous[item.id] = &item;
+    rates.clear();
+    double dt = now - lastConnections;
+    for (auto &item : list.rows) {
+      auto it = previous.find(item.id);
+      if (it == previous.end() || dt <= 0 || dt > 6) continue;
+      auto prior = it->second;
+      rates[item.id] = "↑ " + Traffic::speed(max(0., (double(item.up) - prior->up) / dt)) +
+                       "    ↓ " + Traffic::speed(max(0., (double(item.down) - prior->down) / dt));
+    }
+    lastConnections = now;
+    sort(list.rows.begin(), list.rows.end(), [](auto &a, auto &b) { return a.id < b.id; });
+    activeConnections = move(list);
+    caption(connectionSummary, to_string(activeConnections.rows.size()) +
+            " 个活动连接    内存 " + volume(activeConnections.rss * 1024) + "    累计 ↑ " + volume(activeConnections.up) +
+            "    ↓ " + volume(activeConnections.down));
+    drawConnections();
+  }
+  void pollConnections() {
+    if (connectionGeneration != client.generation || !client.pid || page != 4) {
+      if (connectionGeneration) {
+        activeConnections = {};
+        rates.clear();
+        connectionGeneration = 0;
+        connectionOffset = 0;
+        drawConnections();
+      }
+      nextConnections = loadingGeneration = 0;
+      if (page != 4) return;
+      if (!client.pid) {
+        caption(connectionSummary, "启动内核后查看活动连接");
+        return;
+      }
+      connectionGeneration = client.generation;
+      gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(connectionPause), false);
+      caption(connectionSummary, "正在读取活动连接…");
+    }
+    if (loadingConnections.valid()) {
+      if (loadingConnections.wait_for(0ms) != future_status::ready) return;
+      try {
+        auto list = loadingConnections.get();
+        if (loadingGeneration == connectionGeneration && !checked(connectionPause))
+          updateConnections(move(list), Traffic::now());
+      } catch (const exception &) {
+        caption(connectionSummary, "读取失败，稍后重试 · 列表为上次结果");
+      }
+    }
+    if (!gtk_widget_get_visible(win) || checked(connectionPause) ||
+        monotonicSeconds() < nextConnections) return;
+    nextConnections = monotonicSeconds() + 2;
+    loadingGeneration = connectionGeneration;
+    loadingConnections = async(launch::async, ConnectionList::inspect, client.secret, client.pid, client.data / "geoip.metadb");
+  }
+  void connectionPage() {
+    auto p = pageBox(4, false);
+    auto head = box(p, true, 6);
+    connectionSummary = style(label(head, "启动内核后查看活动连接", true), "sub");
+    button(head, "关闭全部", [this] {
+      if (client.pid && approve("关闭全部活动连接？下载和通话会中断。"))
+        work("关闭全部连接", [this] { client.api("/connections", "DELETE"); });
+    });
+    button(head, "重置连接", [this] {
+      if (client.pid && approve("重启内核并恢复当前代理模式？现有连接会中断。"))
+        work("重置连接", [this] { client.resetConnections(); });
+    });
+    auto controls = box(p, true, 8);
+    connectionSearch = input(controls, "搜索域名或 IP", true);
+    listen(connectionSearch, "changed", [this] { connectionOffset = 0; drawConnections(); });
+    connectionPause = add(controls, gtk_check_button_new_with_label("暂停刷新"));
+    listen(connectionPause, "toggled", [this] { nextConnections = 0; });
+    connectionPrev = button(controls, "上一页", [this] {
+      connectionOffset = max(0, connectionOffset - 30);
+      drawConnections();
+    });
+    connectionCount = fixed(controls, "0", "small");
+    connectionNext = button(controls, "下一页", [this] {
+      connectionOffset += 30;
+      drawConnections();
+    });
+    auto scroll = add(p, gtk_scrolled_window_new(nullptr, nullptr), true);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    connectionRows = box(nullptr, false, 8);
+    gtk_widget_set_margin_end(connectionRows, 10);
+    gtk_container_add(GTK_CONTAINER(scroll), connectionRows);
+    style(label(p, "每 2 秒刷新 · 关闭单条连接可能中断下载或通话"), "small");
+    drawConnections();
+  }
   void logPage() {
     auto p = pageBox(3, false), r = box(p, true, 8);
     level = add(r, gtk_combo_box_text_new());
-    choices(level, {"全部", "INFO", "WARN", "ERROR"}, "全部");
-    filter = input(r, "搜索客户端日志", true);
+    choices(level, {"全部", "INFO", "WARN", "ERROR", "内核"}, "全部");
+    filter = input(r, "搜索客户端和内核日志", true);
     pause = add(r, gtk_check_button_new_with_label("暂停滚动"));
     button(r, "复制", [this] {
       copyText(logText());
@@ -1747,8 +2217,8 @@ struct Window {
     }
     fixed(brand, "FreeCat", "brand");
     const char *icons[] = {"view-grid-symbolic", "network-workgroup-symbolic",
-                           "preferences-system-symbolic", "view-list-symbolic"};
-    for (int i = 0; i < 4; i++) {
+                           "preferences-system-symbolic", "view-list-symbolic", "network-wired-symbolic"};
+    for (int i : {0, 1, 4, 2, 3}) {
       auto n = nav[i] =
           style(style(add(side, gtk_button_new()), "flat"), "nav");
       auto r = box(nullptr, true, 12);
@@ -1830,6 +2300,7 @@ struct Window {
     proxies();
     settings();
     logPage();
+    connectionPage();
     auto foot = style(box(root, true, 6), "foot");
     spinner = add(foot, gtk_spinner_new());
     status = style(label(foot, "", true), "small");
@@ -1867,6 +2338,12 @@ struct Window {
         fold(readFile("/proc/sys/kernel/osrelease")).find("microsoft") !=
             string::npos);
     resume.poll();
+    g_signal_connect(g_network_monitor_get_default(), "network-changed",
+                     G_CALLBACK(+[](GNetworkMonitor *, gboolean available, gpointer p) {
+                       auto window = static_cast<Window *>(p);
+                       window->offline = !available;
+                       window->network.signal(monotonicSeconds());
+                     }), this);
     upstream = client.monitor();
     render();
     gtk_widget_show(win);
@@ -1892,6 +2369,33 @@ struct Window {
   }
 };
 int main(int argc, char **argv) {
+  if (argc > 1 && string(argv[1]) == "--inspect-profile") {
+    if (argc != 3) {
+      cerr << "用法：freecat --inspect-profile <文件路径或 ->\n";
+      return 2;
+    }
+    try {
+      ifstream file;
+      if (string(argv[2]) != "-") {
+        file.open(argv[2], ios::binary);
+        if (!file) throw Error("无法打开配置文件");
+      }
+      istream &input = file.is_open() ? file : cin;
+      string raw((8 << 20) + 1, '\0');
+      input.read(raw.data(), raw.size());
+      if (input.bad()) throw Error("无法读取配置文件");
+      raw.resize(input.gcount());
+      auto summary = ProfileYaml(raw).inventory();
+      cout << json_object_to_json_string_ext(summary.get(), JSON_C_TO_STRING_PRETTY) << endl;
+      return 0;
+    } catch (const Error &error) {
+      cerr << error.what() << endl;
+      return 1;
+    } catch (const exception &) {
+      cerr << "读取配置失败，请检查文件、YAML 格式和大小（上限 8 MiB）\n";
+      return 1;
+    }
+  }
   umask(0077);
   signal(SIGPIPE, SIG_IGN);
   curl_global_init(CURL_GLOBAL_DEFAULT);

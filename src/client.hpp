@@ -3,8 +3,11 @@
 #include "services.hpp"
 #include "session.hpp"
 #include "updates.hpp"
+#include "quality.hpp"
+#include "connections.hpp"
 #include "endpoints.hpp"
 #include <arpa/inet.h>
+#include <linux/capability.h>
 
 struct Group {
   string current;
@@ -25,6 +28,8 @@ struct Client {
   Options options;
   bool externalSnapshot = false;
   map<string, string> matched;
+  // Keep search progress across core restarts, separately for rule and GLOBAL.
+  array<size_t, 2> routeAttempts{};
   bool automatic() const { return !externalSnapshot && bool(options.trojanHosts); }
   static string endpointVersion() {
     static const string id = sha(bundledEndpoints);
@@ -32,12 +37,19 @@ struct Client {
   }
   bool preferTun = false;
   bool autoConnect = false;
+  bool closeOld = false;
+  map<string, string> selections, memberIds;
+  map<string, SwitchGuard> switchGuards;
+  string selectionWarning;
   string relayGroup, preRelayNode;
   Autostart autostart;
+  shared_ptr<CoreLog> coreLog = make_shared<CoreLog>();
   pid_t pid = 0;
   Desktop desktop;
   map<string, Group> groups;
   map<string, int> delays;
+  RouteHistory quality;
+  fs::path historyPath = data / "route-history-v1.txt";
   Json settings;
   shared_future<string> bootstrap;
   string cos, ua, baseline;
@@ -46,10 +58,20 @@ struct Client {
       [](string url, string method, string body, string header, string agent) {
         return request(url, method, body, header, false, agent);
       };
-  string preferred;
+  string preferred, lastLoginFailure;
   int interval = 0;
   void persist() {
     J j = settings.get();
+    auto network = json_object_new_object();
+    for (auto &[key, setting] : options.net.values)
+      json_object_object_add(network, key.c_str(), json_object_new_string(setting.c_str()));
+    json_object_object_add(j, "network", network);
+    json_object_object_add(j, "local_provider", json_object_new_string(options.provider.c_str()));
+    auto saved = json_object_new_object();
+    for (const auto &[group, member] : selections)
+      json_object_object_add(saved, group.c_str(), json_object_new_string(member.c_str()));
+    json_object_object_add(j, "selected_map", saved);
+    json_object_object_add(j, "close_old_connections", json_object_new_boolean(closeOld));
     if (!externalSnapshot)
       json_object_object_add(j, "trusted_endpoint_version",
           json_object_new_string(automatic() ? endpointVersion().c_str() : ""));
@@ -86,6 +108,7 @@ struct Client {
     if (lockfd < 0 || flock(lockfd, LOCK_EX | LOCK_NB))
       throw Error("自由猫已在运行或目录不可写");
     recoverPair();
+    quality.load(historyPath, time(nullptr));
     unsigned char bytes[32];
     if (getrandom(bytes, 32, 0) != 32)
       throw Error("无法初始化随机密钥");
@@ -133,7 +156,27 @@ struct Client {
     options.lan = num(j, "lan");
     preferTun = num(j, "prefer_tun");
     autoConnect = num(j, "auto_connect") == 1;
-    if (!externalSnapshot && val(j, "trusted_endpoint_version") == endpointVersion())
+    auto network = field(j, "network");
+    if (json_object_is_type(network, json_type_object)) {
+      for (auto &f : Network::schema()) {
+        auto s = val(network, f.key.c_str());
+        if (!s.empty()) options.net.values[f.key] = s;
+      }
+      options.net.validate();
+    }
+    auto id = val(j, "local_provider");
+    if (id.size() == 64 && id.find_first_not_of("0123456789abcdef") == string::npos)
+      options.provider = id;
+    closeOld = num(j, "close_old_connections") == 1;
+    auto saved = field(j, "selected_map");
+    if (json_object_is_type(saved, json_type_object)) {
+      json_object_object_foreach(saved, key, value) {
+        if (strlen(key) == 64 && str(value).size() == 64) selections[key] = str(value);
+      }
+    }
+    // A stored empty version means disabled. Never silently accept a changed list.
+    if (!externalSnapshot && (!field(j, "trusted_endpoint_version") ||
+                              val(j, "trusted_endpoint_version") == endpointVersion()))
       options.trojanHosts = snapshotHosts(bundledEndpoints);
     preferred = val(j, "last_gateway");
     interval = clamp<int64_t>(num(j, "component_update_days"), 0, 365);
@@ -150,7 +193,14 @@ struct Client {
   static string loadCos(string url) {
     if (!trusted(url))
       throw Error("COS 地址无效");
-    auto encoded = request(url).data;
+    string encoded;
+    try {
+      encoded = request(url).data;
+    } catch (const TransportError &e) {
+      if (quitting || (!temporary(e.code) && e.code != CURLE_HTTP2)) throw;
+      // Only retry the public configuration GET, with the same URL and TLS checks.
+      encoded = request(url, "GET", "", "", false, "FlClash", 0, true).data;
+    }
     gsize n = 0;
     auto decoded = g_base64_decode(encoded.c_str(), &n);
     if (!decoded)
@@ -195,6 +245,9 @@ struct Client {
     auto last = find(hosts.begin(), hosts.end(), preferred);
     if (last != hosts.end())
       rotate(hosts.begin(), last, last + 1);
+    if (!lastLoginFailure.empty())
+      stable_partition(hosts.begin(), hosts.end(),
+                       [&](const string &h) { return h != lastLoginFailure; });
     for (auto h : hosts) {
       if (quitting)
         break;
@@ -220,11 +273,33 @@ struct Client {
     }
     return false;
   }
+  void tryBackupGateway() {
+    // Public HTTPS hosts in the provider's 2026-12-26 configuration.
+    // Only probe after an explicit click. Login is a separate action.
+    if (!jwt.empty()) throw Error("请先退出账号");
+    vector<string> candidates{"https://tuc.skyoutdoors.com.cn",
+                              "https://tccdnclient.miaowuppaa.com"};
+    auto current = host;
+    if (!probe(candidates, current))
+      throw Error(current.empty() ? "备用网关均不可达，请检查虚拟机网络和 DNS"
+                                  : "没有其他可用的备用网关，原网关未变");
+  }
   void discover(const string &failed = {}) {
     auto first = move(bootstrap);
     if (probe(custom, failed))
       return;
-    auto j = parse(first.valid() ? first.get() : loadCos(cos));
+    Json j;
+    try {
+      j = parse(first.valid() ? first.get() : loadCos(cos));
+    } catch (const TransportError &e) {
+      if (temporary(e.code) && !preferred.empty() && probe({preferred}, failed))
+        return;
+      if (e.code == CURLE_OPERATION_TIMEDOUT)
+        throw Error("下载网关列表超时，请点击「尝试备用网关」或检查网络");
+      if (e.code == CURLE_COULDNT_RESOLVE_HOST)
+        throw Error("网关列表域名解析失败，请检查 DNS");
+      throw Error(string("下载网关列表失败 · ") + e.what());
+    }
     auto hosts = field(j.get(), "hosts");
     if (!json_object_is_type(hosts, json_type_array))
       throw Error("网关列表无效");
@@ -257,6 +332,7 @@ struct Client {
         // Only repeat a login when no request could have reached the server.
         if (loginRequest && e.code != CURLE_COULDNT_RESOLVE_HOST &&
             e.code != CURLE_COULDNT_CONNECT) {
+          lastLoginFailure = host;
           host.clear();
           throw;
         }
@@ -307,6 +383,7 @@ struct Client {
       throw Error("登录失败，请检查邮箱和密码");
     save(cfg / "auth.json", object({{"email", user}, {"jwt", token}}));
     preferred = host;
+    lastLoginFailure.clear();
     email = user;
     jwt = token;
     password = pass;
@@ -429,6 +506,38 @@ struct Client {
           throw Error("节点提供者尚未加载");
       }
     }
+    memberIds.clear();
+    for (const auto &[name, endpoint] : catalog.endpoints)
+      memberIds[name] = sha(name + '\0' + endpoint);
+    auto endpoints = catalog.endpoints;
+    if (!want.net.get("url0").empty() || !want.net.get("url1").empty())
+      for (auto &item : endpoints) item.second += '\0' + want.net.url(0) + '\0' + want.net.url(1);
+    quality.bind(endpoints);
+    restoreSelections();
+  }
+  string tunProblem(const string &path) const {
+    if (access("/dev/net/tun", R_OK | W_OK))
+      return "无法读写 /dev/net/tun，请检查设备和权限";
+    if (pid) {
+      // File capabilities only take effect at exec, not on a config reload.
+      ifstream status("/proc/" + to_string(pid) + "/status");
+      string line;
+      while (getline(status, line)) {
+        if (line.rfind("CapEff:", 0) != 0) continue;
+        if (strtoull(line.c_str() + 7, nullptr, 16) & (1ULL << CAP_NET_ADMIN))
+          return {};
+        return "运行中的内核缺少 cap_net_admin，授权后请断开并重新连接";
+      }
+      return "无法读取内核进程权限，请检查内核状态";
+    }
+    if (access(path.c_str(), X_OK)) return "未找到可执行的 Mihomo 内核";
+    try {
+      if (command({"getcap", fs::canonical(path).string()}).find("cap_net_admin") != string::npos)
+        return {};
+    } catch (const exception &) {
+      return "无法检查 TUN 权限，请检查 libcap2-bin 和内核路径";
+    }
+    return "TUN 需要 cap_net_admin，请参考安装说明";
   }
   void apply(Options next, string source = "") {
     if (!relayGroup.empty() && (next.tun || next.lan || next.port == 7892))
@@ -447,11 +556,10 @@ struct Client {
     }
     lock_guard<mutex> guard(componentFiles);
     prepare(yaml);
-    if (next.tun && !fs::exists("/dev/net/tun"))
-      throw Error("未找到 /dev/net/tun");
-    if (next.tun &&
-        command({"getcap", binary}).find("cap_net_admin") == string::npos)
-      throw Error("TUN 需要 cap_net_admin，请参考安装说明");
+    if (next.tun) {
+      auto problem = tunProblem(binary);
+      if (!problem.empty()) throw Error(problem);
+    }
     auto tmp = data / "candidate.yaml";
     save(tmp, yaml);
     try {
@@ -463,6 +571,7 @@ struct Client {
     auto staged = data / "candidate.raw";
     auto marker = data / "pending-update";
     auto previous = options;
+    auto previousSelections = selections;
     auto reload = [&](const string &payload) {
       api("/configs?force=true", "PUT", object({{"payload", payload}}));
     };
@@ -478,10 +587,10 @@ struct Client {
         attempted = true;
         reload(yaml);
         verifyLoaded(next, catalog);
-        if (!externalSnapshot && next.trojanHosts && relayGroup.empty() &&
+        if (!externalSnapshot && next.trojanHosts && !catalog.matched.empty() && relayGroup.empty() &&
             (!automatic() || (update && (desktop.active || next.tun)) ||
              (next.tun && !previous.tun)))
-          pickRoute(next.mode, catalog.matched);
+          pickRoute(next.mode, catalog.matched, false, true);
       }
       save(marker, "pending");
       fs::rename(tmp, run);
@@ -491,6 +600,7 @@ struct Client {
       fs::remove(marker);
     } catch (...) {
       options = previous;
+      selections = move(previousSelections);
       error_code ec;
       fs::remove(tmp, ec);
       fs::remove(staged, ec);
@@ -513,7 +623,67 @@ struct Client {
     relayGroup.clear();
     preRelayNode.clear();
     if (desktop.active)
-      desktop.set(next.port);
+      desktop.set(next.port, next.net.list("bypass"));
+  }
+  void configureNetwork(Network net) {
+    net.validate();
+    auto next = options;
+    next.net = move(net);
+    if (fs::exists(raw)) apply(next);
+    else {
+      auto previous = options;
+      options = next;
+      try { persist(); }
+      catch (...) { options = previous; throw; }
+    }
+    delays.clear();
+    switchGuards.clear();
+    ++generation;
+  }
+  void importProvider(string path) {
+    if (!pid) throw Error("请先启动内核");
+    auto next = options;
+    next.provider.clear();
+    if (!path.empty()) {
+      if (!fs::is_regular_file(path) || fs::file_size(path) > (8 << 20))
+        throw Error("请使用 8 MiB 内的节点 YAML 文件");
+      auto source = readFile(path);
+      Catalog entries;
+      runtimeYaml(source, Options{}, secret, {}, &entries);
+      if (entries.nodes.empty() || !entries.providers.empty())
+        throw Error("本地文件必须直接包含 proxies 节点");
+      next.provider = sha(source);
+      auto dest = data / ("local-" + next.provider + ".yaml");
+      if (!fs::exists(dest)) save(dest, source);
+    }
+    apply(next);
+  }
+  struct Provider { string path, title; };
+  vector<Provider> providers() {
+    vector<Provider> result;
+    for (string kind : {"proxies", "rules"}) {
+      auto path = "/providers/" + kind;
+      auto j = api(path);
+      auto all = field(j.get(), "providers");
+      if (!json_object_is_type(all, json_type_object)) continue;
+      json_object_object_foreach(all, name, item) {
+        auto type = val(item, "vehicleType");
+        if (type == "Compatible") continue;
+        auto nodes = field(item, "proxies");
+        auto count = json_object_is_type(nodes, json_type_array) ?
+            int64_t(json_object_array_length(nodes)) : num(item, "ruleCount");
+        result.push_back({path + "/" + escape(name),
+          string(kind == "rules" ? "规则 · " : "节点 · ") + name + " · " + type +
+          " · " + to_string(count) + " 条 · " + val(item, "updatedAt")});
+      }
+    }
+    return result;
+  }
+  void resetConnections() {
+    if (!pid || !relayGroup.empty()) throw Error("请启动内核并关闭临时转发");
+    bool tun = options.tun, proxy = desktop.active;
+    stop();
+    connectProxy(tun, proxy);
   }
   void readPlan(J d) {
     planName = val(field(d, "plan"), "name");
@@ -572,9 +742,9 @@ struct Client {
       lastRefresh = time(nullptr);
       due = lastRefresh + r.hours * 3600;
     } catch (...) {
-      // A failed refresh must not postpone the next attempt (especially a
-      // startup fallback after a failed -t or reload).
-      due = lastRefresh + 900;
+      // A cached session may never have refreshed in this process. Basing
+      // retries on lastRefresh would immediately retrigger every GTK tick.
+      due = time(nullptr) + 900;
       throw;
     }
   }
@@ -605,9 +775,59 @@ struct Client {
         g.names.push_back(str(json_object_array_get_idx(a, i)));
     }
   }
-  void select(string group, string node) {
-    api("/proxies/" + escape(group), "PUT", object({{"name", node}}));
-    groups.at(group).current = node;
+  void closeConnection(const string &id) {
+    if (!Connection::safeId(id)) throw Error("连接标识无效");
+    try { api("/connections/" + escape(id), "DELETE"); }
+    catch (const HttpError &e) { if (e.status != 404) throw; }
+  }
+  string memberId(const string &name) const {
+    auto it = memberIds.find(name);
+    return it == memberIds.end() ? sha(name) : it->second;
+  }
+  void restoreSelections() {
+    for (auto &[name, group] : groups) {
+      auto saved = selections.find(sha(name));
+      if (!group.selectable || saved == selections.end()) continue;
+      for (const auto &member : group.names) {
+        if (member == relayName || memberId(member) != saved->second) continue;
+        if (group.current != member) select(name, member, true);
+        break;
+      }
+    }
+  }
+  void select(string group, string node, bool temporary = false, bool staging = false) {
+    auto &g = groups.at(group);
+    if (!g.selectable || find(g.names.begin(), g.names.end(), node) == g.names.end())
+      throw Error("所选节点已不在手动策略组中");
+    string previous = g.current;
+    auto path = "/proxies/" + escape(group);
+    vector<string> oldIds;
+    if (!temporary && !staging && closeOld && previous != node && !previous.empty()) {
+      try {
+        auto list = ConnectionList::fetch(secret);
+        for (auto &row : list.rows)
+          if (row.used(group, previous)) oldIds.push_back(row.id);
+      } catch (const Error &) { selectionWarning = "无法获取旧连接，已保留原连接"; }
+    }
+    if (previous != node) api(path, "PUT", object({{"name", node}}));
+    g.current = val(api(path).get(), "now");
+    if (g.current != node) throw Error("内核未确认节点选择，请刷新后重试");
+    if (temporary || node == relayName) return;
+    auto key = sha(group), id = memberId(node);
+    if (selections[key] != id) {
+      selections[key] = id;
+      if (!staging) {
+        try { persist(); }
+        catch (const exception &) { selectionWarning = "线路已切换，但未能保存选择"; }
+      }
+    }
+    if (previous != node && !staging)
+      switchGuards[group].switched(previous, g_get_monotonic_time() / G_USEC_PER_SEC);
+    for (auto &connection : oldIds) {
+      if (quitting) break;
+      try { closeConnection(connection); }
+      catch (const Error &) { selectionWarning = "线路已切换，部分旧连接未能关闭"; break; }
+    }
   }
   void setAutomatic(bool enabled) {
     if (externalSnapshot) throw Error("请取消外部快照后重启");
@@ -622,38 +842,72 @@ struct Client {
       try { persist(); }
       catch (...) { options = previous; throw; }
     }
+    routeAttempts = {};
   }
-  using Measurements = map<string, int>;
+  struct Measurements : map<string, int> {
+    using map<string, int>::map;
+    RouteHistory::Targets targets;
+  };
+  void recordDelays(const Measurements &results) {
+    for (auto &[name, ms] : results) delays[name] = ms;
+    quality.record(historyPath, results, time(nullptr), results.targets);
+  }
   using Probe = function<int(const string &, int)>;
   // Probe at most one node per host in each wave before trying another port.
   static string bestRoute(const Group &g, const map<string, string> &hosts,
-                          const Probe &probe, Measurements &results, bool force) {
+                          const Probe &probe, Measurements &results, bool force,
+                          size_t attempt = 0, const RouteHistory *history = nullptr,
+                          const SwitchGuard *guard = nullptr) {
+    results.clear();
+    results.targets = {};
     map<string, vector<string>> buckets;
     for (auto &name : g.names)
       if (hosts.count(name)) buckets[hosts.at(name)].push_back(name);
     if (buckets.empty()) throw Error("没有匹配的节点，请关闭自动选线并刷新订阅");
-    if (!force && hosts.count(g.current) &&
+    if (!force && !quitting && hosts.count(g.current) &&
         find(g.names.begin(), g.names.end(), g.current) != g.names.end()) {
       results[g.current] = probe(g.current, 0);
-      if (results[g.current] > 0) return g.current;
+      results.targets[0][g.current] = results[g.current];
+      if (results[g.current] > 0 && !quitting) return g.current;
+    }
+    for (auto &[host, names] : buckets) {
+      const auto count = names.size();
+      // Visit pairs in order. For even sizes shift by one after each full
+      // sweep so a node isn't permanently tied to the same test URL.
+      size_t offset = 2 * attempt;
+      if (count % 2 == 0) offset += attempt / (count / 2);
+      rotate(names.begin(), names.begin() + offset % count, names.end());
+      // A failed current node already used the first URL. Keep the second
+      // slot intact so its candidate still gets a turn on the other URL.
+      if (results.count(names.front())) names.front() = names.back();
     }
     for (int round = 0; round < 2 && !quitting; ++round) {
       map<string, future<int>> jobs;
       for (auto &[host, names] : buckets) {
-        auto it = find_if(names.begin(), names.end(), [&](const string &name) {
-          return !results.count(name);
-        });
-        if (it == names.end()) it = names.begin();
-        jobs.emplace(*it, async(launch::async, probe, *it, round));
+        const auto &name = names[round % names.size()];
+        if (!round && results.count(name)) continue;
+        jobs.emplace(name, async(launch::async, probe, name, round));
       }
       string best;
+      int bestScore = -1;
+      auto now = time(nullptr);
       for (auto &[name, job] : jobs) {
-        int delay = results[name] = job.get();
-        if (delay > 0 && (best.empty() || delay < results.at(best))) best = name;
+        int delay = job.get();
+        if (delay < 0) continue; // cancelled probes have no latency sample
+        results[name] = delay;
+        results.targets[round][name] = delay;
+        if (!delay) continue;
+        int score = history ? history->predicted(name, delay, now, round) : 0;
+        if (guard) score -= guard->penalty(name, g_get_monotonic_time() / G_USEC_PER_SEC);
+        if (best.empty() || score > bestScore ||
+            (score == bestScore && delay < results.at(best))) {
+          best = name;
+          bestScore = score;
+        }
       }
       if (!best.empty() && !quitting) return best;
     }
-    throw Error("候选节点测速均未通过，请重试或关闭自动选线");
+    throw Error("本轮测速未通过，重试将轮换候选节点");
   }
   string routeGroup(const string &mode, const map<string, string> &hosts) const {
     string target;
@@ -666,38 +920,68 @@ struct Client {
     if (target.empty()) throw Error("没有匹配的手动策略组，请关闭自动选线并刷新订阅");
     return target;
   }
-  static int routeDelay(const string &key, const string &name, int round) {
-      auto url = round ? "https://cp.cloudflare.com/generate_204"
-                       : "https://www.gstatic.com/generate_204";
+  static int routeDelay(const string &key, const string &name, int round, Network net) {
+    return routeRequest(key, name, round, nullptr, net);
+  }
+  static int routeRequest(const string &key, const string &name, int round,
+                          atomic<gint64> *deadline, const Network &net) {
+      auto url = net.url(round);
       try {
         auto path = "/proxies/" + escape(name) +
                     "/delay?timeout=4500&expected=204&url=" + escape(url);
-        auto j = parse(request(local + path, "GET", "", "Authorization: Bearer " + key).data);
+        auto j = parse(request(local + path, "GET", "", "Authorization: Bearer " + key,
+                               false, "FlClash", 0, false, deadline).data);
         auto delay = num(j.get(), "delay");
-        return delay > 0 && delay <= INT_MAX ? int(delay) : 0;
+        if (delay <= 0 || delay > INT_MAX) return 0;
+        if (deadline) {
+          gint64 open = G_MAXINT64;
+          deadline->compare_exchange_strong(open, g_get_monotonic_time() + 180000);
+        }
+        return int(delay);
       } catch (const HttpError &e) {
         if (e.status != 503 && e.status != 504) throw;
       } catch (const TransportError &e) {
+        if (deadline && e.code == CURLE_ABORTED_BY_CALLBACK) return -1;
         if (e.code != CURLE_OPERATION_TIMEDOUT) throw;
       }
       return 0;
   }
-  void pickRoute(const string &mode, const map<string, string> &hosts, bool force = false) {
+  static Probe routeProbe(const string &key, Network net = {}) {
+    auto deadline = make_shared<atomic<gint64>>(G_MAXINT64);
+    return [key, deadline, net](const string &name, int round) {
+      return routeRequest(key, name, round, deadline.get(), net);
+    };
+  }
+  void pickRoute(const string &mode, const map<string, string> &hosts, bool force = false,
+                 bool staging = false, bool recovery = false) {
+    selectRoute(mode, hosts, force, routeProbe(secret, options.net), staging, recovery);
+  }
+  void selectRoute(const string &mode, const map<string, string> &hosts,
+                   bool force, const Probe &probe, bool staging = false, bool recovery = false) {
     if (mode == "direct" || !relayGroup.empty()) return;
     auto target = routeGroup(mode, hosts);
-    auto probe = [this](const string &name, int round) {
-      return routeDelay(secret, name, round);
-    };
+    auto &attempt = routeAttempts[mode == "global"];
     Measurements results;
-    auto best = bestRoute(groups.at(target), hosts, probe, results, force);
-    if (groups.at(target).current != best) select(target, best);
-    for (auto &[name, ms] : results) delays[name] = ms;
+    string best;
+    try {
+      auto guard = force && !recovery ? nullptr : &switchGuards[target];
+      best = bestRoute(groups.at(target), hosts, probe, results, force, attempt, &quality, guard);
+    } catch (...) {
+      if (!results.empty() && !quitting) ++attempt;
+      if (!quitting) recordDelays(results);
+      throw;
+    }
+    recordDelays(results);
+    select(target, best, false, staging);
+    if (force) ++attempt;
+    else attempt = 0;
   }
-  void autoPick(bool force = false) {
-    if (pid && automatic()) pickRoute(options.mode, matched, force);
+  void autoPick(bool force = false, bool recovery = false) {
+    if (pid && automatic() && !matched.empty())
+      pickRoute(options.mode, matched, force, false, recovery);
   }
   bool watchEnabled() const {
-    return pid && !jwt.empty() && automatic() && relayGroup.empty() &&
+    return pid && !jwt.empty() && automatic() && !matched.empty() && relayGroup.empty() &&
            options.mode != "direct" && (desktop.active || options.tun);
   }
   string watchedNode() const {
@@ -721,7 +1005,7 @@ struct Client {
     auto patch = [&](const string &value) {
       api("/configs", "PATCH", object({{"mode", value}}));
     };
-    if (pid && automatic() && (desktop.active || options.tun))
+    if (pid && automatic() && !matched.empty() && (desktop.active || options.tun))
       pickRoute(mode, matched);
     if (pid)
       patch(mode);
@@ -739,47 +1023,37 @@ struct Client {
   }
   static Measurements probeDelay(const string &group, const string &node,
                                  const vector<string> &members,
-                                 const function<Json(string)> &get) {
+                                 const function<Json(string)> &get, const Network &net = {}) {
     const bool batch = node.empty();
     string path =
         (batch ? "/group/" + escape(group) : "/proxies/" + escape(node)) +
         "/delay?timeout=";
     Measurements results;
     for (int i = 0; i < 2; ++i) {
-      auto url = i ? "https://www.gstatic.com/generate_204"
-                   : "http://cp.cloudflare.com/generate_204";
+      // Preserve the historical Cloudflare-first order for default probes.
+      int target = net.get("url0").empty() && net.get("url1").empty() ? 1 - i : i;
+      auto url = net.url(target);
+      auto &observed = results.targets[target];
+      Json response;
+      int failure = 0;
       try {
-        auto j = get(path + (i ? "6000" : "5000") + "&url=" + escape(url));
-        if (batch) {
-          for (const auto &name : members) {
-            auto delay = num(j.get(), name.c_str());
-            if (results[name] <= 0)
-              results[name] = delay > 0 && delay <= INT_MAX ? int(delay) : 0;
-          }
-        } else
-          results[node] = max<int64_t>(0, num(j.get(), "delay"));
-        if (all_of(results.begin(), results.end(),
-                   [](const auto &p) { return p.second > 0; }))
-          return results;
+        response = get(path + (i ? "6000" : "5000") + "&expected=204&url=" + escape(url));
       } catch (const HttpError &e) {
-        if (e.status != 504 && e.status != 503)
-          throw;
-        int failure = e.status == 504 ? 0 : -2;
-        if (batch) {
-          for (const auto &name : members)
-            if (results[name] <= 0)
-              results[name] = failure;
-        } else
-          results[node] = failure;
+        if (e.status != 504 && e.status != 503) throw;
+        if (e.status == 503) failure = -2;
       } catch (const TransportError &e) {
-        if (e.code != CURLE_OPERATION_TIMEDOUT)
-          throw;
-        if (batch) {
-          for (const auto &name : members)
-            results.emplace(name, 0);
-        } else
-          results[node] = 0;
+        if (e.code != CURLE_OPERATION_TIMEDOUT) throw;
       }
+      auto collect = [&](const string &name) {
+        auto delay = response ? num(response.get(), batch ? name.c_str() : "delay") : 0;
+        observed[name] = delay > 0 && delay <= 60000 ? int(delay) : failure;
+        if (results[name] <= 0) results[name] = observed[name];
+      };
+      if (batch) {
+        for (const auto &name : members) collect(name);
+      } else collect(node);
+      if (all_of(results.begin(), results.end(), [](const auto &p) { return p.second > 0; }))
+        return results;
       if (quitting)
         break;
     }
@@ -839,11 +1113,11 @@ struct Client {
       startSession();
     try {
       if (tun && !options.tun)
-        setTun(true);
+        setTun(true, false);
       else
         autoPick();
       if (desktopProxy)
-        desktop.set(options.port);
+        desktop.set(options.port, options.net.list("bypass"));
     } catch (...) {
       if (started)
         stop();
@@ -898,6 +1172,7 @@ struct Client {
       auto yaml = runtimeYaml(readFile(raw), options, secret, target);
       api("/configs?force=true", "PUT", object({{"payload", yaml}}));
       list();
+      restoreSelections();
     };
     auto restore = [&] {
       auto old = relayGroup, node = preRelayNode;
@@ -905,7 +1180,7 @@ struct Client {
       relayGroup.clear();
       preRelayNode.clear();
       if (groups.count(old))
-        select(old, node);
+        select(old, node, true);
     };
     if (!relayGroup.empty()) {
       restore();
@@ -924,7 +1199,7 @@ struct Client {
     preRelayNode = old;
     try {
       reload(group);
-      select(group, relayName);
+      select(group, relayName, true);
       if (!reachable(probe(options.port)))
         throw Error("转发验证失败，已恢复原节点");
     } catch (...) {
@@ -998,16 +1273,20 @@ struct Client {
       report += "代理出站　未测试\n";
     return report;
   }
-  void setTun(bool enabled) {
-    if (enabled && !pid)
-      startSession();
+  void setTun(bool enabled, bool remember = true) {
+    const bool started = enabled && !pid;
+    if (started) startSession();
+    const bool previous = preferTun;
     auto next = options;
     next.tun = enabled;
-    apply(next);
-    preferTun = enabled;
-    persist();
-    if (pid)
-      list();
+    if (remember) preferTun = enabled;
+    try {
+      apply(next); // verifies the loaded config and commits preferences together
+    } catch (...) {
+      preferTun = previous;
+      if (started) stop();
+      throw;
+    }
   }
   void start(bool prepared = false) {
     if (pid)
@@ -1015,7 +1294,9 @@ struct Client {
     if (!prepared)
       apply(options);
     Catalog catalog;
-    runtimeYaml(readFile(run), options, secret, {}, &catalog);
+    auto rendered = options;
+    rendered.provider.clear();
+    runtimeYaml(readFile(run), rendered, secret, {}, &catalog);
     for (int port : {9090, options.port}) {
       int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
       sockaddr_in addr{};
@@ -1029,20 +1310,28 @@ struct Client {
       if (failed)
         throw Error("端口被占用 · " + to_string(port));
     }
+    int logs[2];
+    if (pipe2(logs, O_CLOEXEC)) throw Error("创建日志管道失败");
     auto parent = getpid();
     pid = fork();
     if (!pid) {
       prctl(PR_SET_PDEATHSIG, SIGTERM);
       if (getppid() != parent)
         _exit(1);
-      int fd = open("/dev/null", O_WRONLY);
+      int fd = logs[1];
       dup2(fd, 1);
       dup2(fd, 2);
       execl(binary.c_str(), binary.c_str(), "-d", data.c_str(), "-f",
             run.c_str(), nullptr);
       _exit(127);
     }
+    close(logs[1]);
+    if (pid > 0) {
+      try { thread(&CoreLog::drain, coreLog, logs[0]).detach(); }
+      catch (...) { close(logs[0]); stop(); throw; }
+    }
     if (pid < 0) {
+      close(logs[0]);
       pid = 0;
       throw Error("无法创建内核进程");
     }
@@ -1062,6 +1351,8 @@ struct Client {
   }
   void logout() {
     stop();
+    quality = {};
+    options.provider.clear();
     for (auto f : {raw, run, data / "raw_sub.yaml.previous", data / "runtime_config.yaml.previous",
                    data / "candidate.raw", data / "candidate.yaml", cfg / "auth.json"})
       fs::remove(f);
@@ -1074,6 +1365,12 @@ struct Client {
     lastRefresh = 0;
     planName.clear();
     matched.clear();
-    if (automatic()) setAutomatic(false);
+    selections.clear();
+    memberIds.clear();
+    switchGuards.clear();
+    routeAttempts = {};
+    persist();
+    fs::remove(historyPath);
+    fs::remove(historyPath.string() + ".new");
   }
 };

@@ -27,7 +27,7 @@ def serve(listener, context, password, marker):
                     + str(len(marker)).encode() + b"\r\n\r\n" + marker)
 
 
-def check(root, listener):
+def check(root, listener, direct, bypass):
     core = shutil.which("mihomo") or Path.home() / ".local/share/freecat-linux/mihomo"
     data = root / "freecat-linux"
     data.mkdir()
@@ -47,7 +47,14 @@ def check(root, listener):
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = str(probe.getsockname()[1])
-    (root / "fixture.yaml").write_text(f"""proxies:
+    for server in (direct, bypass):
+        server.bind(("127.0.0.1", 0))
+        server.listen()
+        server.settimeout(6)
+    (root / "fixture.yaml").write_text(f"""profile: {{store-selected: false}}
+proxies:
+  - {{name: first, type: reject}}
+  - {{name: second, type: reject}}
   - name: '本地 🐈 #1'
     type: trojan
     server: 127.0.0.1
@@ -57,8 +64,8 @@ def check(root, listener):
 proxy-groups:
   - name: Route
     type: select
-    proxies: [REJECT, '本地 🐈 #1']
-rules: ['MATCH,Route']
+    proxies: [REJECT, DIRECT, first, second, '本地 🐈 #1']
+rules: ['DST-PORT,{bypass.getsockname()[1]},DIRECT', 'MATCH,Route']
 """, encoding="utf-8")
     env = {k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")}
     env.update(XDG_CONFIG_HOME=str(root), XDG_DATA_HOME=str(root),
@@ -66,6 +73,28 @@ rules: ['MATCH,Route']
     with subprocess.Popen(["build/tests", "--local-route", port], env=env,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as client:
         for line in client.stdout:
+            if line.strip() == b"INSPECT":
+                from contextlib import ExitStack
+                with ExitStack() as stack:
+                    streams = []
+                    for server in (direct, bypass):
+                        sock = stack.enter_context(socket.create_connection(("127.0.0.1", int(port)), 5))
+                        target = "127.0.0.1:" + str(server.getsockname()[1])
+                        sock.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode())
+                        assert b"200" in sock.recv(4096)
+                        sock.sendall(b"data")
+                        peer = stack.enter_context(server.accept()[0])
+                        peer.settimeout(5)
+                        assert peer.recv(4, socket.MSG_WAITALL) == b"data"
+                        streams.append(peer)
+                    client.stdin.write(b"inspect\n")
+                    client.stdin.flush()
+                    assert client.stdout.readline().strip() == b"CLOSED"
+                    assert streams[0].recv(1) == b""
+                    streams[1].sendall(b"x")
+                    assert sock.recv(1) == b"x"
+                    client.stdin.write(b"continue\n")
+                    client.stdin.flush()
             if line.strip() == b"READY":
                 break
         else:
@@ -84,5 +113,5 @@ rules: ['MATCH,Route']
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as tmp, socket.socket() as listener:
-        check(Path(tmp), listener)
+    with tempfile.TemporaryDirectory() as tmp, socket.socket() as listener, socket.socket() as direct, socket.socket() as bypass:
+        check(Path(tmp), listener, direct, bypass)

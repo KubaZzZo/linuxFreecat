@@ -73,3 +73,25 @@ struct Reconnect {
     if (attempts < 3) ++attempts;
   }
 };
+
+struct NetworkChange {
+  long long due = 0;
+  void signal(long long now) { due = now + 3; }
+  bool poll(long long now) {
+    if (!due || now < due) return false;
+    due = 0;
+    return true;
+  }
+};
+
+struct SwitchGuard {
+  string previous;
+  long long until = 0;
+  void switched(const string &from, long long now) {
+    previous = from;
+    until = now + 120;
+  }
+  int penalty(const string &name, long long now) const {
+    return now < until && name == previous ? 15 : 0;
+  }
+};

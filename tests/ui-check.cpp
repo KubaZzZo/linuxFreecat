@@ -10,6 +10,11 @@ int main(int argc, char **argv) {
       string(getenv("FREECAT_TEST_HOME")) != g_get_user_config_dir() ||
       string(getenv("FREECAT_TEST_HOME")) != g_get_user_data_dir())
     return 2;
+  // The core suite leaves automatic selection disabled. Simulate a new preference.
+  auto settings = fs::path(g_get_user_config_dir()) / "freecat-linux/settings.json";
+  auto fixture = parse(readFile(settings));
+  json_object_object_del(fixture.get(), "trusted_endpoint_version");
+  save(settings, str(fixture.get()));
   Window w;
   g_object_set(gtk_settings_get_default(), "gtk-enable-tooltips", FALSE,
                nullptr);
@@ -33,7 +38,17 @@ int main(int argc, char **argv) {
   w.client.email = "demo@example.invalid";
   w.client.jwt = "demo";
   w.client.due = time(nullptr) + 3600;
-  w.client.setAutomatic(true);
+  assert(w.client.automatic());
+  assert(string(gtk_button_get_label(GTK_BUTTON(w.autoRoute))) == "关闭自动选线");
+  assert(!gtk_widget_is_sensitive(w.retryRoute));
+  w.switchPage(2);
+  while (gtk_events_pending()) gtk_main_iteration();
+  auto settingsScroll = gtk_widget_get_ancestor(w.autoRoute, GTK_TYPE_SCROLLED_WINDOW);
+  auto scroll = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(settingsScroll));
+  gtk_adjustment_set_value(scroll, gtk_adjustment_get_upper(scroll));
+  gtk_widget_grab_focus(w.autoRoute);
+  snapshot("default-route-check.png");
+  w.switchPage(0);
   w.reconnect = Reconnect{false, true};
   w.reconnect.retry(Window::monotonicSeconds());
   w.render();
@@ -138,10 +153,20 @@ int main(int argc, char **argv) {
       g.names.push_back(n);
       w.client.protocols[n] = "VLESS";
       w.client.delays[n] = i * 75;
+      auto id = sha(n);
+      w.client.quality.ids[n] = id;
+      auto &series = w.client.quality.records[id];
+      series.clear();
+      for (int j = 8; j >= 0; --j)
+        series.push_back({time(nullptr) - j * 60, j == 4 ? 0 : i * 75 + j * 5,
+                          {j == 4 ? 0 : i * 75 + j * 5, j == 4 ? 0 : j % 3 ? -1 : 90}});
     }
   }
   w.render();
-  w.switchPage(1);
+  gtk_button_clicked(GTK_BUTTON(w.chooseNode));
+  assert(w.page == 1 && gtk_widget_get_visible(w.routeStrip));
+  assert(string(gtk_label_get_text(GTK_LABEL(w.routeName))) ==
+         w.client.groups.at(selected(w.group)).current);
   assert(w.columns == 2);
   assert(!gtk_window_get_decorated(GTK_WINDOW(w.win)));
   auto settle = [] {
@@ -156,9 +181,67 @@ int main(int argc, char **argv) {
   assert(gtk_widget_get_visible(w.empty));
   gtk_entry_set_text(GTK_ENTRY(w.search), "");
   settle();
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(w.sortBy), true);
+  gtk_button_clicked(GTK_BUTTON(w.nodeFilters[3]));
+  auto tiles = gtk_container_get_children(GTK_CONTAINER(w.grid));
+  assert(g_list_length(tiles) == 1);
+  g_list_free(tiles);
+  gtk_entry_set_text(GTK_ENTRY(w.search), "Local");
+  settle();
+  assert(gtk_widget_get_visible(w.empty));
+  gtk_button_clicked(GTK_BUTTON(w.emptyAction));
+  settle();
+  assert(!w.nodeFilter && entry(w.search).empty());
+  gtk_combo_box_set_active(GTK_COMBO_BOX(w.sortBy), 1);
   assert(!gtk_widget_get_visible(w.empty));
+  gtk_combo_box_set_active(GTK_COMBO_BOX(w.sortBy), 2);
+  assert(gtk_combo_box_get_active(GTK_COMBO_BOX(w.sortBy)) == 2);
+  auto firstTile = gtk_grid_get_child_at(GTK_GRID(w.grid), 0, 0);
+  auto components = gtk_container_get_children(GTK_CONTAINER(firstTile));
+  auto tip = gtk_widget_get_tooltip_text(GTK_WIDGET(components->data));
+  assert(tip && string(tip).find("01 /") != string::npos);
+  g_free(tip);
+  g_list_free(components);
   snapshot("nodes-check.png");
+  bool viewed = false;
+  g_timeout_add(250, +[](gpointer data) -> gboolean {
+    auto windows = gtk_window_list_toplevels();
+    for (auto p = windows; p; p = p->next) {
+      if (!GTK_IS_DIALOG(p->data)) continue;
+      auto win = gtk_widget_get_window(GTK_WIDGET(p->data));
+      auto shot = gdk_pixbuf_get_from_window(win, 0, 0, gdk_window_get_width(win), gdk_window_get_height(win));
+      gdk_pixbuf_save(shot, "history-check.png", "png", nullptr, nullptr);
+      g_object_unref(shot);
+      *static_cast<bool *>(data) = true;
+      gtk_dialog_response(GTK_DIALOG(p->data), GTK_RESPONSE_CLOSE);
+    }
+    g_list_free(windows);
+    return G_SOURCE_REMOVE;
+  }, &viewed);
+  w.showHistory("测试节点 • 01 / 较长的节点名称");
+  assert(viewed);
+  assert(gtk_widget_get_allocated_width(w.win) == 900 &&
+         gtk_widget_get_allocated_height(w.win) == 600);
+  auto &shown = w.client.groups.at(selected(w.group));
+  auto originalSize = shown.names.size();
+  for (int i = 0; i < 110; ++i)
+    shown.names.push_back("分页测试 " + to_string(i));
+  w.showNodes();
+  settle();
+  assert(gtk_widget_get_visible(w.pager) && gtk_widget_get_allocated_width(w.win) == 900);
+  gtk_button_clicked(GTK_BUTTON(w.later));
+  assert(w.offset == 30);
+  gtk_button_clicked(GTK_BUTTON(w.nodeFilters[1]));
+  assert(!w.offset && !gtk_widget_get_visible(w.pager));
+  shown.names.resize(originalSize);
+  gtk_button_clicked(GTK_BUTTON(w.nodeFilters[0]));
+  w.client.options.trojanHosts = snapshotHosts(bundledEndpoints);
+  w.client.matched["Local"] = "local.invalid";
+  w.render();
+  assert(gtk_widget_get_visible(w.routeAction) &&
+         string(gtk_button_get_label(GTK_BUTTON(w.routeAction))) == "重新优选");
+  w.client.matched.clear();
+  w.client.options.trojanHosts.reset();
+  w.render();
   gtk_combo_box_set_active(GTK_COMBO_BOX(w.theme), 2);
   w.switchPage(2);
   for (auto widget : {w.atLogin, w.autoConnect}) {
@@ -173,7 +256,24 @@ int main(int argc, char **argv) {
   assert(w.client.preferTun && !w.client.options.tun);
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(w.tunPreference), false);
   assert(!w.client.preferTun && !w.client.options.tun);
+  assert(!w.client.closeOld);
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(w.closeOldToggle), true);
+  assert(w.client.closeOld && num(parse(readFile(w.client.cfg / "settings.json")).get(),
+                                  "close_old_connections"));
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(w.closeOldToggle), false);
+  assert(!w.client.closeOld);
   snapshot("settings-check.png");
+  auto advanced = gtk_widget_get_ancestor(w.advancedFields.at("nameserver"), GTK_TYPE_EXPANDER);
+  assert(advanced && w.advancedFields.size() == Network::schema().size());
+  gtk_expander_set_expanded(GTK_EXPANDER(advanced), true);
+  auto scrolled = gtk_widget_get_ancestor(advanced, GTK_TYPE_SCROLLED_WINDOW);
+  assert(scrolled);
+  snapshot("expanded-check.png");
+  auto adjustment = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scrolled));
+  gtk_adjustment_set_value(adjustment, 500);
+  snapshot("advanced-check.png");
+  gtk_adjustment_set_value(adjustment, 0);
+  gtk_expander_set_expanded(GTK_EXPANDER(advanced), false);
   assert(!w.client.automatic() && !gtk_widget_is_sensitive(w.retryRoute));
   g_idle_add(+[](gpointer) -> gboolean {
     auto windows = gtk_window_list_toplevels();
@@ -188,6 +288,38 @@ int main(int argc, char **argv) {
   gtk_widget_grab_focus(w.autoRoute);
   snapshot("auto-route-check.png");
   assert(!w.job.valid());
+  gtk_button_clicked(GTK_BUTTON(w.nav[4]));
+  settle();
+  assert(w.connectionGeneration == w.client.generation);
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(w.connectionPause), true);
+  ConnectionList open;
+  open.up = 1638400;
+  open.down = 10485760;
+  open.rows = {{"a", "files.example:443", "tcp", {"测试节点 A", "Test"}, 10240, 65536},
+               {"b", "assets.example:443", "tcp", {"DIRECT"}, 2048, 8192}};
+  w.updateConnections(open, 100);
+  open.rows[0].down += 204800;
+  w.updateConnections(open, 102);
+  assert(w.rates.at("a").find("100.0 KiB/s") != string::npos);
+  gtk_entry_set_text(GTK_ENTRY(w.connectionSearch), "files");
+  auto rows = gtk_container_get_children(GTK_CONTAINER(w.connectionRows));
+  assert(g_list_length(rows) == 1);
+  g_list_free(rows);
+  gtk_entry_set_text(GTK_ENTRY(w.connectionSearch), "");
+  snapshot("connections-check.png");
+  w.switchPage(2);
+  settle();
+  assert(w.activeConnections.rows.empty());
+  g_signal_emit_by_name(g_network_monitor_get_default(), "network-changed", FALSE);
+  auto offlineAt = w.network.due;
+  w.monitorRoute(offlineAt);
+  assert(w.offline && !w.job.valid());
+  g_signal_emit_by_name(g_network_monitor_get_default(), "network-changed", TRUE);
+  auto restoredAt = w.network.due;
+  w.monitorRoute(restoredAt - 1);
+  assert(w.network.due && !w.offline);
+  w.monitorRoute(restoredAt);
+  assert(!w.network.due && (!w.connected() || w.exitPending));
   w.services = Services::fromConfig(
       parse(
           R"({"notice":1,"OnlineTicket":1,"Customer":"https://help.example","InviteLink":"https://invite.example/?code=","TrafficDetails":0})")

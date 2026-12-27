@@ -141,8 +141,10 @@ int main(int argc, char **) {
     save(c.run, "stale runtime configuration");
     responseRefresh(c, captured + "bad: [unterminated\n");
     auto oldRefresh = c.lastRefresh;
+    auto failedAt = time(nullptr);
     try { c.refresh(); fail("invalid update was accepted"); } catch (const Client::InvalidProfile &) {}
-    check(c.lastRefresh == oldRefresh && c.due == oldRefresh + 900 && !c.pid, "invalid update changed refresh state");
+    check(c.lastRefresh == oldRefresh && c.due >= failedAt + 900 &&
+          c.due <= time(nullptr) + 900 && !c.pid, "invalid update changed refresh state");
     check(readFile(c.raw) == selectedRaw && readFile(c.run) == "stale runtime configuration", "invalid update overwrote configuration");
     for (int code : {302, 403, 429, 500, 503, 567}) {
       responseRefresh(c, captured, code);
@@ -190,9 +192,12 @@ int main(int argc, char **) {
     c.start(true);
     auto prior = readFile(c.run);
     responseRefresh(c, captured + "invalid: [\n");
-    oldRefresh = c.lastRefresh;
+    oldRefresh = c.lastRefresh = time(nullptr) - 86400;
+    failedAt = time(nullptr);
     try { c.refresh(); fail("invalid update bypassed running core"); } catch (const Client::InvalidProfile &) {}
-    check(c.pid && c.due == oldRefresh + 900 && readFile(c.raw) == captured && readFile(c.run) == prior, "invalid running update corrupted session");
+    check(c.pid && c.lastRefresh == oldRefresh && c.due >= failedAt + 900 &&
+          c.due <= time(nullptr) + 900 && readFile(c.raw) == captured &&
+          readFile(c.run) == prior, "invalid running update corrupted session");
     c.stop();
     check(readFile(c.raw) == captured && readFile(c.run) == prior, "stopping rewritten state");
     save(c.run, "old runtime missing from the core cache");

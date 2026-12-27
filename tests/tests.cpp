@@ -48,6 +48,18 @@ int main(int argc, char **argv) {
   checkDesktopRollback();
   umask(0077);
   curl_global_init(CURL_GLOBAL_DEFAULT);
+  if (argc == 2 && string(argv[1]) == "--route-speed") {
+    Group group{"DIRECT", {"a-slow", "b-first", "c-fast"}, true};
+    map<string, string> hosts{{"a-slow","one"}, {"b-first","two"}, {"c-fast","three"}};
+    Client::Measurements results;
+    auto start = chrono::steady_clock::now();
+    auto best = Client::bestRoute(group, hosts, Client::routeProbe("local-test"), results, true);
+    assert(!results.count("a-slow"));
+    auto elapsed = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now() - start);
+    assert(best == "c-fast" && results.at("b-first") == 90 && results.at(best) == 40);
+    cout << elapsed.count() << endl;
+    return 0;
+  }
   assert(!trusted("https://127.0.0.1") && !trusted("http://bad.example") &&
          trusted("https://good.example"));
   assert(val(parse(object({{"email", "a\"b"}})).get(), "email") == "a\"b");
@@ -65,6 +77,15 @@ external-controller: 0.0.0.0:4444
           R"({"version":"3.1.0","body":"common","platforms":{"linux":{"version":"4.0"}}})",
           "3.1.0") == "上游版本变化 · 4.0\ncommon\n");
   ResumeDetector resume;
+  NetworkChange network;
+  network.signal(10);
+  network.signal(12);
+  assert(!network.poll(13) && network.poll(15) && !network.poll(16));
+  SwitchGuard guard;
+  guard.switched("old", 10);
+  assert(guard.penalty("old", 129) == 15 && !guard.penalty("old", 130));
+  assert(!guard.penalty("other", 11));
+  assert(!Connection::safeId("../all") && !Connection::safeId(""));
   assert(!resume.sample(4000, 3000));
   assert(!resume.sample(6000, 5000));
   assert(resume.sample(15000, 5100));
@@ -115,11 +136,64 @@ external-controller: 0.0.0.0:4444
     assert(result.size() == 1);
     result.clear();
     assert(Client::bestRoute(g, hosts, healthy, result, true) == "c");
+    SwitchGuard recent;
+    recent.switched("c", g_get_monotonic_time() / G_USEC_PER_SEC);
+    RouteHistory cold;
+    assert(Client::bestRoute(g, hosts, healthy, result, true, 0, &cold, &recent) == "a");
+    assert(Client::bestRoute(g, hosts, [](const string &name, int) {return name == "c" ? 89 : 0;},
+                             result, true, 0, &cold, &recent) == "c");
     assert(result.size() == 2 && result.count("a") && result.count("c"));
+    RouteHistory history;
+    history.bind(hosts);
+    auto now = time(nullptr);
+    for (int ms : {0, -2, 900, 30, 0}) {
+      RouteHistory::append(history.records[history.ids.at("c")], {now, ms});
+    }
+    for (int ms : {100, 95, 97})
+      RouteHistory::append(history.records[history.ids.at("a")], {now, ms});
+    assert(Client::bestRoute(g, hosts, healthy, result, true, 0, &history) == "a");
+    assert(Client::bestRoute(g, hosts, [](const string &n, int) { return n == "a" ? 0 : 85; },
+                             result, true, 0, &history) == "c");
+    assert(history.recent("a", now).size() == 3);
+    assert(history.recent("a", now + RouteHistory::retention).empty());
+    assert(RouteHistory::summarize({}).score == -1);
+    assert(RouteHistory::summarize({{now, 0}, {now, -2}}).score == 0);
+    auto stats = RouteHistory::summarize({{now, 80}, {now, 0}, {now, 120}});
+    assert(stats.average == 100 && stats.jitter == 40 && stats.successes == 2);
     result.clear();
     auto fallback = [](const string &n, int wave) { return wave && n == "d" ? 64 : 0; };
     assert(Client::bestRoute(g, hosts, fallback, result, false) == "d");
     assert(result.size() == 4 && result.at("d") == 64);
+    // An even-sized bucket must eventually try every node on both URLs.
+    for (int count : {1, 2, 3, 4, 19, 28, 47}) {
+      Group many{"DIRECT", {}, true};
+      map<string, string> sharedHost;
+      for (int i = 0; i < count; ++i) {
+        many.names.push_back(to_string(i));
+        sharedHost[to_string(i)] = "shared";
+      }
+      set<pair<string, int>> seen;
+      for (int i = 0; i < count; ++i) {
+        try {
+          Client::bestRoute(many, sharedHost, [&](const string &name, int round) {
+            seen.emplace(name, round);
+            return 0;
+          }, result, true, i);
+          assert(false);
+        } catch (const Error &) {}
+      }
+      assert(seen.size() == size_t(2 * count));
+    }
+    int calls = 0;
+    assert(Client::bestRoute({"a", {"a"}, true}, hosts,
+        [&](const string &, int round) { ++calls; return round ? 23 : 0; },
+        result, false) == "a");
+    assert(calls == 2 && result.at("a") == 23);
+    auto secondOnly = [](const string &name, int round) {
+      return name == "b" && round == 1 ? 40 : 0;
+    };
+    assert(Client::bestRoute({"a", {"a", "b"}, true}, hosts,
+                             secondOnly, result, false) == "b");
     for (auto candidates : {hosts, map<string, string>{}}) {
       result.clear();
       try {
@@ -147,6 +221,7 @@ external-controller: 0.0.0.0:4444
     return parse(++attempts == 1 ? R"({"a":45})" : R"({"a":0,"b":80})");
   });
   assert(attempts == 2 && recovered.at("a") == 45 && recovered.at("b") == 80);
+  assert(recovered.targets[1].at("b") == 0 && recovered.targets[0].at("b") == 80);
   attempts = 0;
   auto complete = Client::probeDelay("group", "", {"a"}, [&](string) {
     ++attempts;
@@ -174,7 +249,20 @@ external-controller: 0.0.0.0:4444
   tunOptions.tun = true;
   auto tunYaml = runtimeYaml(sample, tunOptions, "abc");
   assert(tunYaml.find("inet6-address: ['fdfe:dcba:9876::1/126']") != string::npos);
-  assert(tunYaml.find("dns-hijack: ['any:53']") != string::npos);
+  assert(tunYaml.find("dns-hijack: ['any:53', 'tcp://any:53']") != string::npos);
+  assert(tunYaml.find("nameserver: ['system']") != string::npos);
+  assert(yaml.find("dns-hijack") == string::npos && yaml.find("nameserver:") == string::npos);
+  auto noDns = runtimeYaml("dns: {enable: false}\n" + sample, tunOptions, "abc");
+  assert(noDns.find("dns-hijack") == string::npos && noDns.find("nameserver:") == string::npos);
+  auto customDns = runtimeYaml("dns: {nameserver: [192.0.2.53, 192.0.2.54]}\n" + sample, tunOptions, "abc");
+  assert(customDns.find("192.0.2.53, 192.0.2.54") != string::npos &&
+         customDns.find("'system'") == string::npos);
+  for (string address : {"127.0.0.1:9090", "[::1]:18791", "localhost:65536", "127.0.0.1:bad"}) {
+    try {
+      runtimeYaml("dns: {listen: '" + address + "'}\n" + sample, o, "abc");
+      assert(false);
+    } catch (const Error &) {}
+  }
   const string profile = R"(dns:
   listen: 127.0.0.1:1053
   default-nameserver: [https://resolver.invalid/dns-query]
@@ -286,25 +374,144 @@ proxies:
     fs::create_directories(data);
     if (fs::exists(data / "settings.json") || fs::exists(data / "auth.json"))
       return 2;
-    if (argc == 3 && string(argv[1]) == "--local-route") {
+    if (argc == 2 && string(argv[1]) == "--test-tun") {
+      auto parent = getenv("FREECAT_PARENT_NET");
+      if (!parent || fs::read_symlink("/proc/self/ns/net") == parent) return 2;
       Client c;
-      Options localOptions;
-      localOptions.port = stoi(argv[2]);
-      c.apply(localOptions, readFile(dir / "fixture.yaml"));
+      auto source = "hosts: {check.invalid: 192.0.2.55}\n" + sample;
+      c.apply(o, source);
       c.start(true);
-      c.select("Route", "本地 🐈 #1");
-      c.list();
-      assert(c.groups.at("Route").current == "本地 🐈 #1");
-      cout << "READY" << endl;
+      c.setTun(true, false);
+      assert(c.options.tun && !c.preferTun);
+      cout << "TUN READY" << endl;
       string line;
       getline(cin, line);
+      c.setTun(false);
+      assert(!c.options.tun && readFile(c.raw) == source);
+      assert(readFile(c.run).find("dns-hijack") == string::npos);
       c.stop();
       return line == "done" ? 0 : 1;
     }
+    if (argc == 3 && string(argv[1]) == "--local-route") {
+      {
+        Client first;
+        Options localOptions;
+        localOptions.port = stoi(argv[2]);
+        first.apply(localOptions, readFile(dir / "fixture.yaml"));
+        first.start(true);
+        first.select("Route", "本地 🐈 #1");
+        first.stop();
+        assert(readFile(first.cfg / "settings.json").find("本地") == string::npos);
+      }
+      Client c;
+      c.startSession();
+      assert(c.groups.at("Route").current == "本地 🐈 #1");
+      auto before = c.selections;
+      c.selections[sha("Route")] = sha("removed");
+      c.restoreSelections();
+      assert(c.groups.at("Route").current == "本地 🐈 #1");
+      c.selections = before;
+      c.select("Route", "本地 🐈 #1");
+      c.list();
+      assert(c.groups.at("Route").current == "本地 🐈 #1");
+      c.stop();
+      c.startSession();
+      assert(c.groups.at("Route").current == "本地 🐈 #1");
+      assert(!c.closeOld);
+      c.select("Route", "DIRECT");
+      cout << "INSPECT" << endl;
+      string commandLine;
+      getline(cin, commandLine);
+      assert(commandLine == "inspect");
+      auto open = ConnectionList::fetch(c.secret);
+      assert(open.rows.size() == 2);
+      assert(count_if(open.rows.begin(), open.rows.end(), [](auto &row) {
+        return row.used("Route", "DIRECT");
+      }) == 1);
+      c.closeOld = true;
+      c.select("Route", "REJECT");
+      assert(c.selectionWarning.empty());
+      cout << "CLOSED" << endl;
+      getline(cin, commandLine);
+      assert(commandLine == "continue");
+      c.closeOld = false;
+      map<string, string> candidates{{"first", "loopback"}, {"second", "loopback"},
+                                     {"本地 🐈 #1", "loopback"}};
+      auto measure = [](const string &name, int) { return name == "本地 🐈 #1" ? 15 : 0; };
+      try {
+        c.selectRoute("rule", candidates, false, measure);
+        assert(false);
+      } catch (const Error &) {}
+      assert(c.groups.at("Route").current == "REJECT");
+      assert(c.delays.at("first") == 0 && c.delays.at("second") == 0);
+      c.stop();
+      c.startSession();
+      c.selectRoute("rule", candidates, false, measure);
+      assert(c.groups.at("Route").current == "本地 🐈 #1");
+      assert(c.quality.recent("本地 🐈 #1", time(nullptr)).size() == 1);
+      c.list();
+      assert(c.quality.recent("本地 🐈 #1", time(nullptr)).size() == 1);
+      cout << "READY" << endl;
+      string line;
+      getline(cin, line);
+      c.logout();
+      assert(!fs::exists(c.historyPath) && c.quality.records.empty() && c.selections.empty());
+      return line == "done" ? 0 : 1;
+    }
+    {
+      auto file = data / "quality-test.txt";
+      auto now = time(nullptr);
+      RouteHistory first;
+      first.bind({{"private node", "host.invalid"}});
+      for (int i = 1; i <= 25; ++i)
+        first.record(file, {{"private node", i}}, now - 25 + i);
+      first.record(file, {{"private node", -1}}, now);
+      auto stored = readFile(file);
+      assert(stored.find("private") == string::npos && stored.find("host.invalid") == string::npos);
+      auto legacyId = sha("legacy node" + string(1, '\0') + "old.invalid");
+      save(file, "invalid row\n" + legacyId + " " + to_string(now) + " 77\n" + stored);
+      RouteHistory restored;
+      restored.load(file, now);
+      restored.bind({{"legacy node", "old.invalid"}});
+      assert(restored.recent("legacy node", now).at(0).ms == 77);
+      assert(restored.recent("legacy node", now, 1).empty());
+      restored.bind({{"private node", "host.invalid"}});
+      auto items = restored.recent("private node", now);
+      assert(items.size() == 20 && items.front().ms == 6 && items.back().ms == 25);
+      assert(restored.recent("private node", now, 0).empty());
+      RouteHistory::Targets samples;
+      samples[0]["private node"] = 55;
+      samples[1]["private node"] = 0;
+      restored.record(file, {{"private node", 55}}, now, samples);
+      RouteHistory byUrl;
+      byUrl.bind({{"private node", "host.invalid"}});
+      byUrl.load(file, now);
+      assert(byUrl.recent("private node", now, 0).at(0).ms == 55);
+      assert(byUrl.recent("private node", now, 1).at(0).ms == 0);
+      assert(byUrl.predicted("private node", 45, now, 0) > byUrl.predicted("private node", 45, now, 1));
+      restored.bind({{"private node", "other.invalid"}});
+      assert(restored.recent("private node", now).empty());
+    }
+    {
+      Client fresh;
+      assert(fresh.automatic() && fresh.options.trojanHosts->size() == 121);
+      fresh.logout();
+      assert(fresh.automatic());
+    }
+    {
+      Client restored;
+      assert(restored.automatic());
+      restored.setAutomatic(false);
+      restored.logout();
+    }
+    { Client disabled; assert(!disabled.automatic()); }
+    save(data / "settings.json", R"({"trusted_endpoint_version":"older"})");
+    { Client changed; assert(!changed.automatic()); }
     save(
         data / "settings.json",
         R"({"custom_hosts":["https://test.example"],"subscribe_user_agent":"FreeCatTest","component_update_days":4,"unknown":42})");
     Client c;
+    assert(c.automatic());
     assert(!c.autoConnect && !c.autostart.enabled());
     c.autostart.set(true);
     assert(c.autostart.enabled());
@@ -373,18 +580,82 @@ proxies:
     }
     if (fs::exists(c.raw) || fs::exists(c.run) || !c.jwt.empty())
       return 2;
-    c.apply(o, sample);
+    auto defaultOptions = c.options;
+    defaultOptions.port = o.port;
+    c.apply(defaultOptions, sample);
     auto saved = parse(readFile(data / "settings.json"));
     assert(num(saved.get(), "unknown") == 42 &&
            val(saved.get(), "subscribe_user_agent") == "FreeCatTest");
     c.startSession();
     auto tunConfig = c.api("/configs");
+    assert(ConnectionList::inspect(c.secret, c.pid, data / "geoip.metadb").rss > 0);
+    if (fs::exists(data / "geoip.metadb")) {
+      Regions regions(data / "geoip.metadb");
+      assert(!regions.lookup("8.8.8.8").empty() && regions.lookup("example.org").empty());
+    }
+    assert(!c.coreLog->take().empty());
+    c.api("/connections", "DELETE");
+    auto localFile = data / "fixture.yaml";
+    save(localFile, "proxies: [{name: LocalNode, type: http, server: 127.0.0.1, port: 13333}]");
+    c.importProvider(localFile);
+    assert(!c.providers().empty() && readFile(c.raw) == sample);
+    c.api("/providers/proxies/FreeCat-local", "PUT");
+    Network advanced;
+    advanced.values = {{"ipv6","false"},{"stack","system"},{"tcp-concurrent","true"},
+      {"sniffer","true"},{"unified-delay","true"},{"dns-mode","fake-ip"},
+      {"nameserver","1.1.1.1, 8.8.8.8"},{"find-process-mode","off"},
+      {"route-address","0.0.0.0/0"},{"url0","https://test.example/check"},
+      {"bypass","*.example.org,192.0.2.0/24"},{"interface-name","lo"}};
+    auto withEndpoint = sample;
+    withEndpoint.insert(withEndpoint.find("proxy-groups:"),
+        " - {name: Probe, type: http, server: 127.0.0.1, port: 13334}\n");
+    c.apply(c.options, withEndpoint);
+    auto memberBefore = c.memberId("Probe");
+    auto historyBefore = c.quality.ids.at("Probe");
+    c.configureNetwork(advanced);
+    assert(c.memberId("Probe") == memberBefore && c.quality.ids.at("Probe") != historyBefore);
+    bool customProbe = false;
+    Client::probeDelay("", "VM", {}, [&](string path) {
+      if (path.find(escape(advanced.url(0))) != string::npos) customProbe = true;
+      return parse(R"({"delay":20})");
+    }, advanced);
+    assert(customProbe);
+    auto live = c.api("/configs");
+    assert(!num(live.get(),"ipv6") && num(live.get(),"tcp-concurrent"));
+    assert(readFile(c.run).find("fake-ip") != string::npos);
+    assert(advanced.list("bypass").size() == 2);
+    for (auto key : {"url0","route-address","stack","nameserver","bypass"}) {
+      auto bad = advanced;
+      bad.values[key] = "bad 'value";
+      try { c.configureNetwork(bad); assert(false); } catch (const Error &) {}
+      assert(c.options.net.values == advanced.values);
+    }
+    c.configureNetwork({});
+    assert(c.quality.ids.at("Probe") == historyBefore);
+    c.apply(c.options, sample);
+    c.resetConnections();
+    c.select("Test", "LocalNode");
+    c.select("Test", "DIRECT");
+    c.importProvider("");
+    assert(c.options.provider.empty());
     assert(field(field(tunConfig.get(), "tun"), "enable") &&
            !num(field(tunConfig.get(), "tun"), "enable"));
+    if (!c.tunProblem(c.binary).empty()) {
+      auto beforeTun = readFile(c.run);
+      try {
+        c.setTun(true);
+        assert(false);
+      } catch (const Error &) {}
+      assert(c.pid && !c.options.tun && !c.preferTun && readFile(c.run) == beforeTun);
+    }
     cout << str(c.api("/version").get()) << endl;
     c.select("Test", "DIRECT");
     c.list();
     assert(c.groups.at("Test").current == "DIRECT");
+    assert(c.automatic() && c.matched.empty());
+    c.autoPick();
+    assert(c.groups.at("Test").current == "DIRECT");
+    c.setAutomatic(false);
     try {
       c.setAutomatic(true);
       assert(false);
@@ -543,6 +814,50 @@ proxies:
     } catch (const TransportError &) {
       assert(posts == 1 && c.host.empty());
     }
+    assert(c.lastLoginFailure == "https://new.example");
+    c.send = [](string url, string method, string body, string auth, string) {
+      assert(method == "GET" && body.empty() && auth.empty());
+      assert(url == "https://old.example/api/v1/guest/comm/config");
+      return Response{R"({"data":{}})"};
+    };
+    c.discover();
+    assert(c.host == "https://old.example");
+    c.custom.clear();
+    auto unavailable = [&] {
+      promise<string> pending;
+      c.bootstrap = pending.get_future().share();
+      pending.set_exception(make_exception_ptr(TransportError(CURLE_OPERATION_TIMEDOUT)));
+      c.host.clear();
+    };
+    c.preferred = "https://old.example";
+    unavailable();
+    c.discover();
+    assert(c.host == c.preferred);
+    unavailable();
+    c.preferred.clear();
+    try {
+      c.discover();
+      assert(false);
+    } catch (const Error &e) {
+      assert(string(e.what()).find("下载网关列表超时") != string::npos);
+    }
+    c.jwt.clear();
+    int backupChecks = 0;
+    c.send = [&](string url, string method, string body, string auth, string) {
+      assert(method == "GET" && body.empty() && auth.empty());
+      ++backupChecks;
+      if (url == "https://tuc.skyoutdoors.com.cn/api/v1/guest/comm/config")
+        throw TransportError(CURLE_OPERATION_TIMEDOUT);
+      assert(url == "https://tccdnclient.miaowuppaa.com/api/v1/guest/comm/config");
+      return Response{R"({"data":{}})"};
+    };
+    c.tryBackupGateway();
+    assert(c.host == "https://tccdnclient.miaowuppaa.com" && backupChecks == 2);
+    try {
+      c.tryBackupGateway();
+      assert(false);
+    } catch (const Error &) {}
+    assert(backupChecks == 3 && c.host == "https://tccdnclient.miaowuppaa.com");
     c.options.tun = true;
     c.preferTun = true;
     c.stop();

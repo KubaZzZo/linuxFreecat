@@ -45,7 +45,12 @@ string themeCSS(bool dark) {
  .mono,spinbutton,spinbutton entry,textview text {font-family:"DejaVu Sans Mono","Noto Sans Mono CJK SC","Noto Sans CJK SC",monospace;font-feature-settings:"tnum";}
  .card,.tile {background:@surface;border:1px solid @line;border-radius:12px;padding:12px 16px;}
  .tile {padding:9px 10px;}
- .selected {border-color:@accent;box-shadow:inset 3px 0 @accent;}
+ .route-strip {background:@tint;color:@ink;border:1px solid alpha(@accent,0.24);border-radius:12px;padding:10px 14px;}
+ .route-strip .sub {color:@accent;}
+ .history {padding:16px;}
+ button.flat.score {min-height:18px;padding:1px 4px;color:@accent;font-size:12px;}
+ .tile.selected {background:mix(@surface,@tint,0.42);border-color:@accent;box-shadow:inset 3px 0 @accent;}
+ .tile.selected button.flat:disabled {color:@accent;}
  .login {padding:28px;}
  button,entry,spinbutton,combobox button,textview text {
  background:@surface;color:@ink;border:1px solid @line;border-radius:7px;

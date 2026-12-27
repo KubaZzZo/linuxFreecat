@@ -184,6 +184,33 @@ int progress(void *, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
   return quitting ? 1 : 0;
 }
 const string local = "http://127.0.0.1:9090";
+// A blocked easy_perform may not call its progress hook for a second.
+// Poll only raced controller requests so they can stop at the shared deadline.
+CURLcode performUntil(CURL *handle, const atomic<gint64> &deadline) {
+  unique_ptr<CURLM, decltype(&curl_multi_cleanup)> multi(curl_multi_init(), curl_multi_cleanup);
+  if (!multi || curl_multi_add_handle(multi.get(), handle) != CURLM_OK)
+    return CURLE_FAILED_INIT;
+  CURLcode result = CURLE_ABORTED_BY_CALLBACK;
+  while (!quitting && g_get_monotonic_time() < deadline.load()) {
+    int running = 0;
+    if (curl_multi_perform(multi.get(), &running) != CURLM_OK) {
+      result = CURLE_RECV_ERROR;
+      break;
+    }
+    if (!running) {
+      int pending = 0;
+      auto msg = curl_multi_info_read(multi.get(), &pending);
+      result = msg && msg->msg == CURLMSG_DONE ? msg->data.result : CURLE_RECV_ERROR;
+      break;
+    }
+    if (curl_multi_poll(multi.get(), nullptr, 0, 25, nullptr) != CURLM_OK) {
+      result = CURLE_RECV_ERROR;
+      break;
+    }
+  }
+  curl_multi_remove_handle(multi.get(), handle);
+  return result;
+}
 struct TransportError : Error {
   CURLcode code;
   explicit TransportError(CURLcode c)
@@ -191,7 +218,8 @@ struct TransportError : Error {
 };
 Response request(string url, string method = "GET", string body = "",
                  string header = "", bool asset = false, string ua = "FlClash",
-                 int proxy = 0) {
+                 int proxy = 0, bool ipv4Http1 = false,
+                 const atomic<gint64> *deadline = nullptr) {
   bool controller = url.rfind(local + "/", 0) == 0;
   if (!controller && !trusted(url))
     throw Error("仅支持 HTTPS 域名");
@@ -215,6 +243,10 @@ Response request(string url, string method = "GET", string body = "",
     l = curl_slist_append(l, "Content-Type: application/json");
   curl_easy_setopt(h, CURLOPT_HTTPHEADER, l);
   curl_easy_setopt(h, CURLOPT_URL, url.c_str());
+  if (ipv4Http1) {
+    curl_easy_setopt(h, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
+    curl_easy_setopt(h, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
+  }
   curl_easy_setopt(h, CURLOPT_USERAGENT, ua.c_str());
   if (proxy) {
     string address = "http://127.0.0.1:" + to_string(proxy);
@@ -245,7 +277,7 @@ Response request(string url, string method = "GET", string body = "",
   if (!body.empty())
     curl_easy_setopt(h, CURLOPT_POSTFIELDS, body.c_str());
   curl_easy_setopt(h, CURLOPT_CUSTOMREQUEST, method.c_str());
-  auto rc = curl_easy_perform(h);
+  auto rc = deadline ? performUntil(h, *deadline) : curl_easy_perform(h);
   // Only retry idempotent reads interrupted before an HTTP response.
   if (method == "GET" && !controller && !quitting && r.data.empty() &&
       rc == CURLE_SSL_CONNECT_ERROR) {
