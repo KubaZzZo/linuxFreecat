@@ -207,6 +207,7 @@ struct ProfileYaml {
     return result;
   }
 
+  string dump();
   string render(const Options &, const string &, const string &, Catalog *, TrojanHosts *);
 };
 
@@ -471,6 +472,10 @@ string ProfileYaml::render(const Options &o, const string &secret, const string 
     yaml_document_append_sequence_item(&document, p, relay);
     yaml_document_append_sequence_item(&document, selected, stringNode(relayName));
   }
+  return dump();
+}
+
+string ProfileYaml::dump() {
   string out;
   yaml_emitter_t emitter{};
   yaml_emitter_initialize(&emitter); yaml_emitter_set_unicode(&emitter, 1);

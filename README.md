@@ -44,7 +44,7 @@
 sha256sum -c freecat_2.5.0_amd64.deb.sha256 && sudo apt install ./freecat_2.5.0_amd64.deb
 ```
 
-安装后从应用菜单打开 **自由猫 FreeCat**，或在终端以普通用户运行 `freecat`。首次使用需联网获取网关和账号订阅。若订阅依赖尚未缓存的 Geo 数据，需能直接访问 GitHub 下载所需文件，否则首次连接会失败。恢复网络后重新连接即可重试。
+安装后从应用菜单打开 **自由猫 FreeCat**，或在终端以普通用户运行 `freecat`。首次使用需联网获取网关和账号订阅。若缺少当前配置需要的 Geo 数据，客户端会临时启动随包安装的 Mihomo，依次尝试最多 5 个可独立连接的订阅节点，自动入口模式下还会尝试匹配的备用文件和内置入口（每种最多 2 个），从 GitHub 下载并校验。临时代理仅监听本机，不开启 TUN 或修改系统代理。没有可用节点时会尝试直接下载。仅提供远程节点列表的订阅仍需能访问 GitHub 或提前准备离线文件。恢复网络后重新连接即可重试。
 
 ## 快速上手
 
@@ -210,7 +210,7 @@ FREECAT_ENDPOINT_SNAPSHOT=/path/to/config.redacted.yaml ./build/freecat
 
 GeoLite 数据由 [MaxMind](https://www.maxmind.com/) 提供。请遵守 [GeoLite 使用协议](https://www.maxmind.com/en/geolite/eula)，及时更新并在新版发布后 30 天内清除过期副本。Loyalsoldier/geoip 标明 CC BY-SA 4.0 和 GPL-3.0，转换后的数据仍需考虑原始数据的条款。域名清单有各自的许可，部分输入（如 [biliintl.list 和 sharepoint.list](https://github.com/xishang0128/rules/tree/8b05b32709735c98c6b2f0d3a00e8ed1fcbc7800)）未见明确再分发授权。请勿根据生成工具的许可证推断整份数据库的再分发权限。
 
-如需离线使用已保存的订阅，可提前更新规则库，或自行从上游下载所需文件，核验 SHA-256 后按表中本地文件名放到 `${XDG_DATA_HOME:-$HOME/.local/share}/freecat-linux/`。本地已有的完整文件不会在启动前重复下载。
+如需离线使用已保存的订阅，可提前更新规则库，或自行从上游下载所需文件，核验 SHA-256 后按表中本地文件名放到 `${XDG_DATA_HOME:-$HOME/.local/share}/freecat-linux/`。客户端用同名 `.sha256` 文件核验已下载的缓存。手动替换数据库时请同时移走旧的校验文件。无校验文件的旧版及离线数据库只检查基本格式，仍需自行核验来源和摘要。
 
 ## 常见问题
 
@@ -292,6 +292,8 @@ bash scripts/test-wsl.sh --cached --trust-bundled --strict
 在支持非特权用户和网络命名空间的 Linux 上准备 `iproute2`、`unshare`、可访问的 `/dev/net/tun` 及本地 Mihomo，运行 `make tests && python3 tests/local-tun.py`。测试在独立网络命名空间中创建虚拟网卡，用本地静态域名记录验证 UDP 和 TCP 的 DNS 应答，并检查关闭 TUN 后的设备清理。无需更改宿主机路由或给内核文件追加权限。
 
 ### 内核与窗口测试
+
+构建测试程序后，在支持非特权用户命名空间的 Linux 上运行 `python3 tests/geo-bootstrap.py /path/to/mihomo /path/to/mirror`。镜像目录需包含上表四份原名文件。测试在隔离的网络和挂载命名空间内使用临时证书及本地 HTTPS 镜像，检查首个节点不可用时能否换线下载、复用缓存、清理临时内核并启动正式内核。
 
 准备本地 Mihomo 和空的临时 XDG 目录后，使用下方相同的环境变量运行 `./build/tests --geo-online`，可验证从 GitHub 下载四份 Geo 数据、按需复用缓存及两种 GeoIP 模式。离线复测可改用 `./build/tests --geo /path/to/mirror`，镜像目录应包含表中四份上游原名文件及各自的 `.sha256sum`。每次测试使用单独的空目录，避免写入实际账号配置。
 

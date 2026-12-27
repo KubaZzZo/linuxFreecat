@@ -474,6 +474,41 @@ proxies:
     assert(false);
   } catch (Error &) {
   }
+  {
+    string source = R"(proxies:
+  - {name: Local, type: direct}
+  - {name: '剩余流量：1G', type: http, server: ignored, port: 80}
+  - {name: &alias 'A,B', type: http, server: example.org, port: 80, username: *alias}
+  - {name: chained, type: http, server: ignored, port: 80, dialer-proxy: Local}
+rules: ['GEOSITE,cn,DIRECT']
+dns: {enable: true}
+)";
+    auto rendered = runtimeYaml(source, o, "private-controller");
+    assert(bootstrapNodes(rendered) == vector<string>{"A,B"});
+    auto temp = bootstrapYaml(rendered, "A,B", 23456, "geo:test");
+    ProfileYaml parsed(temp);
+    auto top = parsed.fields(parsed.root);
+    for (auto key : {"dns", "external-controller", "tun", "secret", "proxy-groups"})
+      assert(!top.count(key));
+    assert(temp.find("ignored") == string::npos && temp.find("GEOSITE") == string::npos);
+    assert(parsed.text(top["port"]) == "23456" && parsed.text(top["allow-lan"]) == "false");
+    int seen = 0;
+    parsed.each(top["proxies"], [&](auto entry) {
+      auto fields = parsed.fields(entry);
+      assert(parsed.text(fields["name"]) == "GeoNode" && parsed.text(fields["username"]) == "A,B");
+      ++seen;
+    });
+    assert(seen == 1);
+    GeoRoutes routes;
+    string mixed = "proxies: [{name: A, type: trojan, server: a.test, port: 443},"
+                   "{name: B, type: trojan, server: b.test, port: 443},"
+                   "{name: C, type: trojan, server: old.test, port: 443}]";
+    addGeoRoutes(routes, mixed, 5);
+    mixed.replace(mixed.find("old.test"), 8, "c.test");
+    map<string, string> original{{"A", "a.test"}, {"B", "b.test"}, {"C", "c.test"}};
+    addGeoRoutes(routes, mixed, 2, &original);
+    assert(routes.size() == 4 && routes.back().node == "C" && routes.back().host == "c.test");
+  }
   cout << "Unit checks passed" << endl;
   if (argc > 1) {
     if (!getenv("FREECAT_TEST_HOME"))
@@ -486,7 +521,9 @@ proxies:
     fs::create_directories(data);
     if (fs::exists(data / "settings.json") || fs::exists(data / "auth.json"))
       return 2;
-    bool onlineGeo = argc == 2 && string(argv[1]) == "--geo-online";
+    bool backup = argc == 2 && string(argv[1]) == "--geo-backup";
+    bool bootstrap = backup || (argc == 2 && string(argv[1]) == "--geo-bootstrap");
+    bool onlineGeo = bootstrap || (argc == 2 && string(argv[1]) == "--geo-online");
     if (onlineGeo || (argc == 3 && string(argv[1]) == "--geo")) {
       fs::path mirror = onlineGeo ? "" : argv[2];
       Client c;
@@ -501,6 +538,20 @@ proxies:
       };
       string profile = "proxies: [{name: Local, type: direct}]\n"
                        "rules: ['GEOSITE,cn,DIRECT','IP-ASN,13335,DIRECT','GEOIP,CN,DIRECT','MATCH,DIRECT']";
+      if (bootstrap)
+        profile = "proxies: [{name: Offline, type: http, server: 127.0.0.1, port: 18081},"
+                  "{name: Mirror, type: http, server: 127.0.0.1, port: 18082}]\n" +
+                  profile.substr(profile.find("rules:"));
+      if (backup) {
+        string node = "proxies: [{name: Test, type: trojan, port: 18083, sni: github.com, "
+                      "password: fixture, udp: true, skip-cert-verify: false, server: ";
+        profile = node + "127.0.0.2}]\n" + profile.substr(profile.find("rules:"));
+        c.fallbackFile = dir / "backup.yaml";
+        save(c.fallbackFile, node + "backup.test}]");
+        o = c.options;
+        o.preferOriginal = true;
+        o.trojanHosts = snapshotHosts(bundledEndpoints);
+      }
       Catalog catalog;
       runtimeYaml(profile, o, c.secret, {}, &catalog);
       auto &needed = catalog.geo;
@@ -515,8 +566,26 @@ proxies:
       profile = "geodata-mode: true\n" + profile;
       runtimeYaml(profile, o, c.secret, {}, &catalog);
       if (!onlineGeo) prepareGeo(data, catalog.geo, get);
-      c.apply(o, profile);
+      if (backup) {
+        // A remembered endpoint is now offline and the override is unreadable.
+        // Only the original server in the raw profile can fetch GeoIP.dat.
+        profile.replace(profile.find("127.0.0.2"), 9, "backup.test");
+        save(c.raw, profile);
+        save(c.fallbackFile, "proxies: [{name: Test, type: trojan, port: 18083, sni: github.com, "
+                             "udp: true, skip-cert-verify: false, server: offline.test}]");
+        o = c.fileFallback(o);
+        fs::remove(c.fallbackFile);
+        fs::create_symlink(c.fallbackFile, c.fallbackFile);
+        c.apply(o);
+      } else {
+        c.apply(o, profile);
+      }
       assert(!c.missingGeo());
+      if (bootstrap) {
+        for (auto &entry : fs::directory_iterator(data))
+          assert(entry.path().filename().string().rfind(".geo-", 0) != 0);
+        assert(!c.pid && waitpid(-1, nullptr, WNOHANG) == -1 && errno == ECHILD);
+      }
       if (!onlineGeo)
         for (auto &[remote, local] : geoNames)
           assert(readFile(data / local) == readFile(mirror / remote));
@@ -763,6 +832,8 @@ proxies:
       string bytes(2048, 'g');
       const set<string> required{"geosite.dat"};
       auto dest = fixture / "GeoSite.dat";
+      save(dest, string(2048, 'x'));
+      assert(!geoCached(dest));
       save(dest, "partial");
       for (bool offline : {true, false}) {
         try {
@@ -782,6 +853,12 @@ proxies:
       });
       assert(readFile(dest) == bytes);
       prepareGeo(fixture, required, [](string) -> string { throw Error("unexpected request"); });
+      save(dest, string(2048, 'x'));
+      assert(!geoCached(dest));
+      prepareGeo(fixture, required, [&](string url) {
+        return url == geoUrl + "geosite.dat" ? bytes : sha(bytes);
+      });
+      assert(readFile(dest) == bytes && geoCached(dest));
     }
     for (auto &[remote, file] : geoNames)
       save(fixture / file, "old");

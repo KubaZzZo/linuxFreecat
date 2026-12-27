@@ -185,7 +185,7 @@ int progress(void *, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
 }
 const string local = "http://127.0.0.1:9090";
 // A blocked easy_perform may not call its progress hook for a second.
-// Poll only raced controller requests so they can stop at the shared deadline.
+// Poll time-limited requests so they can stop at the shared deadline.
 CURLcode performUntil(CURL *handle, const atomic<gint64> &deadline) {
   unique_ptr<CURLM, decltype(&curl_multi_cleanup)> multi(curl_multi_init(), curl_multi_cleanup);
   if (!multi || curl_multi_add_handle(multi.get(), handle) != CURLM_OK)
@@ -219,7 +219,7 @@ struct TransportError : Error {
 Response request(string url, string method = "GET", string body = "",
                  string header = "", bool asset = false, string ua = "FlClash",
                  int proxy = 0, bool ipv4Http1 = false,
-                 const atomic<gint64> *deadline = nullptr) {
+                 const atomic<gint64> *deadline = nullptr, const string &proxyAuth = {}) {
   bool controller = url.rfind(local + "/", 0) == 0;
   if (!controller && !trusted(url))
     throw Error("仅支持 HTTPS 域名");
@@ -251,6 +251,8 @@ Response request(string url, string method = "GET", string body = "",
   if (proxy) {
     string address = "http://127.0.0.1:" + to_string(proxy);
     curl_easy_setopt(h, CURLOPT_PROXY, address.c_str());
+    if (!proxyAuth.empty())
+      curl_easy_setopt(h, CURLOPT_PROXYUSERPWD, proxyAuth.c_str());
     curl_easy_setopt(h, CURLOPT_NOPROXY, "");
   }
   curl_easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
@@ -265,6 +267,10 @@ Response request(string url, string method = "GET", string body = "",
   if (controller) {
     curl_easy_setopt(h, CURLOPT_PROXY, "");
     curl_easy_setopt(h, CURLOPT_NOPROXY, "*");
+  }
+  if (asset && deadline) {
+    curl_easy_setopt(h, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+    curl_easy_setopt(h, CURLOPT_LOW_SPEED_TIME, 8L);
   }
   if (asset) {
     curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, 1L);

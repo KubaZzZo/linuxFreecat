@@ -3,6 +3,7 @@
 #include "services.hpp"
 #include "session.hpp"
 #include "updates.hpp"
+#include "bootstrap.hpp"
 #include "quality.hpp"
 #include "connections.hpp"
 #include "endpoints.hpp"
@@ -484,11 +485,12 @@ struct Client {
   }
   bool missingGeo() const {
     for (auto &[name, file] : geoNames)
-      if (!fs::exists(data / file) || fs::file_size(data / file) <= 1024)
+      if (!geoCached(data / file))
         return true;
     return false;
   }
-  void prepare(const Catalog &catalog) {
+  void prepare(const Catalog &catalog, const string &yaml, const Options &next,
+               const string &source) {
     binary = fs::exists(data / "managed.sha256") ? "" : findBin("mihomo");
     if (binary.empty()) {
       binary = (data / "mihomo").string();
@@ -528,8 +530,31 @@ struct Client {
         }
       }
     }
-    prepareGeo(data, catalog.geo,
-               [this](string url) { return download(url, pid ? options.port : 0); });
+    if (pid)
+      prepareGeo(data, catalog.geo, [this](string url) { return download(url, options.port); });
+    else
+      bootstrapGeo(data, binary, yaml, catalog.geo, [&](GeoRoutes &routes) {
+        if (externalSnapshot || !next.trojanHosts) return;
+        auto append = [&](Options alt) {
+          Catalog fallback;
+          auto config = runtimeYaml(source, alt, secret, {}, &fallback);
+          addGeoRoutes(routes, config, 2, &fallback.matched);
+        };
+        // Regenerate from the original subscription, never an already
+        // substituted host, when a remembered fallback is no longer reachable.
+        auto alt = next;
+        if (!next.preferOriginal) {
+          alt.preferOriginal = true;
+          append(alt);
+        }
+        if (!fallbackFile.empty()) {
+          try { append(fileFallback(next)); }
+          catch (const exception &) { selectionWarning = "备用 YAML 不可用，继续尝试其他入口"; }
+        }
+        alt.preferOriginal = false;
+        alt.trojanHosts = snapshotHosts(bundledEndpoints);
+        append(alt);
+      });
   }
   Json api(string path, string method = "GET", string body = "") {
     if (!pid)
@@ -679,7 +704,7 @@ struct Client {
       throw InvalidProfile(e.what());
     }
     lock_guard<mutex> guard(componentFiles);
-    prepare(catalog);
+    prepare(catalog, yaml, next, source);
     if (next.tun) {
       auto problem = tunProblem(binary);
       if (!problem.empty()) throw Error(problem);

@@ -1,6 +1,7 @@
 #pragma once
 #include "io.hpp"
 #include <mutex>
+#include <maxminddb.h>
 mutex componentFiles;
 
 const map<string, string> geoNames = {{"geoip.dat", "GeoIP.dat"},
@@ -77,17 +78,48 @@ void verified(fs::path dest, const string &bytes, const string &hash) {
     throw Error("校验失败 · " + dest.filename().string());
   save(dest, bytes);
 }
+bool geoCached(const fs::path &dest) {
+  if (!fs::is_regular_file(dest) || fs::file_size(dest) <= 1024 ||
+      fs::file_size(dest) > (128u << 20)) return false;
+  auto receipt = dest.string() + ".sha256";
+  if (fs::is_regular_file(receipt))
+    return fs::file_size(receipt) == 64 && sha(readFile(dest)) == readFile(receipt);
+  // Older installations and offline imports have no download receipt.
+  if (dest.extension() != ".dat") {
+    MMDB_s db{};
+    if (MMDB_open(dest.c_str(), MMDB_MODE_MMAP, &db) != MMDB_SUCCESS) return false;
+    MMDB_close(&db);
+    return true;
+  }
+  // Both DAT formats are protobuf lists of length-delimited entries.
+  auto bytes = readFile(dest);
+  size_t pos = 0;
+  while (pos < bytes.size()) {
+    if (bytes[pos++] != 0x0a) return false;
+    size_t length = 0;
+    for (unsigned shift = 0;; shift += 7) {
+      if (pos == bytes.size() || shift >= 28) return false;
+      unsigned char b = bytes[pos++];
+      length |= size_t(b & 127) << shift;
+      if (!(b & 128)) break;
+    }
+    if (!length || length > bytes.size() - pos || bytes[pos] != 0x0a) return false;
+    pos += length;
+  }
+  return !bytes.empty();
+}
 // Only required files block startup. The UI fills the rest after connection.
 void prepareGeo(const fs::path &dir, const set<string> &required, const Fetch &get) {
   for (auto &name : required) {
     auto dest = dir / geoNames.at(name);
-    if (fs::is_regular_file(dest) && fs::file_size(dest) > 1024)
+    if (geoCached(dest))
       continue;
     try {
       auto hash = digest(get(geoUrl + name + ".sha256sum"));
       auto bytes = get(geoUrl + name);
       if (bytes.size() <= 1024) throw Error("文件不完整");
       verified(dest, bytes, hash);
+      save(dest.string() + ".sha256", hash);
     } catch (const Error &e) {
       throw Error("下载规则库 " + dest.filename().string() + " 失败 · " + e.what());
     }
@@ -151,10 +183,15 @@ string updateComponents(fs::path dir, bool kernel, Fetch get) {
     message = "Geo 规则库";
     for (auto &[name, localName] : geoNames) {
       auto sum = digest(get(geoUrl + name + ".sha256sum"));
-      if (fs::exists(dir / localName) && sha(readFile(dir / localName)) == sum)
-        continue;
-      verified(stage / localName, get(geoUrl + name), sum);
-      files.push_back(localName);
+      if (!fs::exists(dir / localName) || sha(readFile(dir / localName)) != sum) {
+        verified(stage / localName, get(geoUrl + name), sum);
+        files.push_back(localName);
+      }
+      auto receipt = localName + ".sha256";
+      if (readFile(dir / receipt) != sum) {
+        save(stage / receipt, sum);
+        files.push_back(receipt);
+      }
     }
   }
   if (quitting)
