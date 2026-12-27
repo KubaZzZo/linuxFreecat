@@ -64,7 +64,7 @@ string themeCSS(bool dark) {
  button.flat {border:1px solid transparent;background:transparent;padding:2px 6px;min-width:0;}
  button.flat:hover {background:alpha(@muted,0.1);}
  button.nav {padding:5px 10px;outline-style:none;outline-width:0;}
- button.nav:focus {border-color:transparent;box-shadow:none;outline-style:none;outline-width:0;}
+ button.nav:focus {outline:2px solid @accent;outline-offset:-3px;}
  .segments {background:@rail;padding:3px;border-radius:9px;}
  button.active,button.active:hover {background:@tint;color:@accent;font-weight:700;}
  .segments button.active {background:@surface;border-color:@line;}

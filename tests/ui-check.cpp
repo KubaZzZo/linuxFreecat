@@ -106,6 +106,98 @@ int main(int argc, char **argv) {
     w.render();
   }
   assert(app_indicator_get_menu(w.indicator));
+  if (getenv("FREECAT_TEST_INPUT")) {
+    // Run only on a dedicated Xvfb display (see README).
+    auto window = GTK_WINDOW(w.win);
+    auto pump = [] {
+      for (int i = 0; i < 35; ++i) {
+        while (gtk_events_pending()) gtk_main_iteration();
+        usleep(10000);
+      }
+    };
+    auto input = [&](vector<string> args) {
+      args.insert(args.begin(), "xdotool");
+      command(args);
+      pump();
+    };
+    auto position = [&](W widget) {
+      int x, y;
+      assert(gtk_widget_translate_coordinates(widget, w.win, 0, 0, &x, &y));
+      return make_pair(x, y);
+    };
+    auto rowPixels = [&](W widget, const string &filename) {
+      auto [x, y] = position(widget);
+      auto img = gdk_pixbuf_get_from_window(gtk_widget_get_window(w.win), x, y,
+                                            gtk_widget_get_allocated_width(widget),
+                                            gtk_widget_get_allocated_height(widget));
+      assert(img);
+      if (!filename.empty())
+        assert(gdk_pixbuf_save(img, filename.c_str(), "png", nullptr, nullptr));
+      vector<guchar> pixels;
+      auto data = gdk_pixbuf_get_pixels(img);
+      for (int row = 0; row < gdk_pixbuf_get_height(img); ++row) {
+        auto start = data + row * gdk_pixbuf_get_rowstride(img);
+        pixels.insert(pixels.end(), start,
+                      start + gdk_pixbuf_get_width(img) * gdk_pixbuf_get_n_channels(img));
+      }
+      g_object_unref(img);
+      return pixels;
+    };
+    auto windows = command({"xdotool", "search", "--onlyvisible", "--pid", to_string(getpid())});
+    auto xid = windows.substr(0, windows.find('\n'));
+    assert(!xid.empty());
+    input({"windowfocus", xid});
+    input({"mousemove", "1000", "700"});
+    auto navFocus = [&](W target) {
+      // Start at the preceding navigation button and move with the Tab key.
+      gtk_widget_grab_focus(target == w.nav[1] ? w.nav[0] : w.nav[4]);
+      input({"key", "Tab"});
+      assert(gtk_window_get_focus(window) == target && gtk_widget_has_visible_focus(target));
+    };
+    auto initialTheme = gtk_combo_box_get_active(GTK_COMBO_BOX(w.theme));
+    for (int theme : {1, 2}) {
+      gtk_combo_box_set_active(GTK_COMBO_BOX(w.theme), theme);
+      w.switchPage(1);
+      auto suffix = theme == 1 ? "-light.png" : "-dark.png";
+      navFocus(w.nav[1]);
+      auto currentFocused = rowPixels(w.nav[1], string("focus-current") + suffix);
+      auto settingsIdle = rowPixels(w.nav[2], "");
+      input({"key", "Tab", "Tab"});
+      assert(gtk_window_get_focus(window) == w.nav[2] && w.page == 1);
+      auto currentIdle = rowPixels(w.nav[1], string("focus-current-idle") + suffix);
+      auto settingsFocused = rowPixels(w.nav[2], string("focus-settings") + suffix);
+      assert(currentIdle != currentFocused && settingsIdle != settingsFocused);
+      w.switchPage(0);
+      navFocus(w.nav[2]);
+      assert(rowPixels(w.nav[1], "") != currentIdle);
+    }
+    gtk_combo_box_set_active(GTK_COMBO_BOX(w.theme), initialTheme);
+    w.switchPage(0);
+    pump();
+    auto [x, y] = position(w.portBtn);
+    auto p = "127.0.0.1:" + to_string(w.client.options.port);
+    auto expected = "export http_proxy=http://" + p + " https_proxy=http://" + p +
+                    " all_proxy=socks5://" + p;
+    auto clip = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
+    auto verifyCopy = [&] {
+      auto value = gtk_clipboard_wait_for_text(clip);
+      assert(value && value == expected);
+      g_free(value);
+      assert(string(gtk_label_get_text(GTK_LABEL(w.status))) == "终端代理命令已复制");
+    };
+    gtk_clipboard_set_text(clip, "unset", -1);
+    input({"mousemove", "--window", xid,
+           to_string(x + 8), to_string(y + 8), "click", "1"});
+    verifyCopy();
+    for (const char *key : {"Return", "space"}) {
+      gtk_clipboard_set_text(clip, "unset", -1);
+      gtk_widget_grab_focus(w.portBtn);
+      assert(gtk_window_get_focus(window) == w.portBtn);
+      input({"key", key});
+      verifyCopy();
+    }
+    cout << "sidebar focus: light and dark pixels differ; proxy command: click, Return and Space" << endl;
+  }
   if (w.connected()) {
     w.lastExit = {"通过", "失败"};
     w.displayConnection();

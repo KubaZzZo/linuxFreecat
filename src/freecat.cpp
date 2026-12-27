@@ -1769,8 +1769,10 @@ struct Window {
                            [this] {
                              auto p =
                                  "127.0.0.1:" + to_string(client.options.port);
-                             copyText(p);
-                             toast("代理地址已复制");
+                             copyText("export http_proxy=http://" + p +
+                                      " https_proxy=http://" + p +
+                                      " all_proxy=socks5://" + p);
+                             toast("终端代理命令已复制");
                            }),
                     "mono");
     style(portBtn, "pill");
@@ -1782,17 +1784,7 @@ struct Window {
         ui::icon(ui::Icon::Copy, 14));
     gtk_button_set_image_position(GTK_BUTTON(portBtn), GTK_POS_RIGHT);
     gtk_button_set_always_show_image(GTK_BUTTON(portBtn), true);
-    gtk_widget_set_tooltip_text(portBtn, "点击复制代理地址，右键复制终端代理命令");
-    g_signal_connect(portBtn, "button-press-event",
-        G_CALLBACK(+[](W, GdkEventButton *event, gpointer data) -> gboolean {
-          if (event->button != GDK_BUTTON_SECONDARY) return FALSE;
-          auto self = static_cast<Window *>(data);
-          auto p = "127.0.0.1:" + to_string(self->client.options.port);
-          copyText("export http_proxy=http://" + p + " https_proxy=http://" + p +
-                   " all_proxy=socks5://" + p);
-          self->toast("终端代理命令已复制");
-          return TRUE;
-        }), this);
+    gtk_widget_set_tooltip_text(portBtn, "复制终端代理命令");
     c = card(panel);
     r = box(c, true);
     fixed(r, "实时流量", "sub");

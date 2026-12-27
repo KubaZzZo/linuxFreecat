@@ -93,7 +93,7 @@ sha256sum -c freecat_2.5.0_amd64.deb.sha256 && sudo apt install ./freecat_2.5.0_
 
 ## 桌面界面
 
-- 概览按代理模式展示线路。规则模式优先显示唯一匹配的手动组，无法确定时显示「按规则分流」。嵌套组会跟踪到最终选中项，具体请求路径见连接页。浏览其他组不改变概览。点击延迟触发后台测速。首个测速地址未取得有效延迟时，客户端会改用备用地址再测一次。超时不会阻止切换模式。概览每 15 秒读取一次内核已有的延迟记录。点击端口复制终端命令，点击「选节点」直接进入节点页。
+- 概览按代理模式展示线路。规则模式优先显示唯一匹配的手动组，无法确定时显示「按规则分流」。嵌套组会跟踪到最终选中项，具体请求路径见连接页。浏览其他组不改变概览。点击延迟触发后台测速。首个测速地址未取得有效延迟时，客户端会改用备用地址再测一次。超时不会阻止切换模式。概览每 15 秒读取一次内核已有的延迟记录。点击端口即可复制终端代理命令，也可以用 Tab 聚焦端口，再按 Enter 或空格。点击「选节点」直接进入节点页。
 - 点击 ☆ 收藏节点，在「全部」中置顶。「最近使用」按时间倒序显示本组内最近手动切换的成员，跨组共保留 12 条，自动切换和恢复不计入。两份列表仅在本地存储节点标识摘要。每页最多 30 个节点，可跨页搜索，按延迟升序或质量评分降序排列，或按可用、未测、失败筛选。数量统计对应当前搜索范围，整组测速仍会测试整个策略组。点击延迟测单个节点，点击可选择的节点名称切换。自动策略组由内核决定选中项。
 - 设置页可保存协议字段和主题偏好，默认跟随 GTK 主题。登录信息只应发送给可信服务。
 - 日志页保留最近 500 条客户端事件，仅保存在本次会话中。暂停时仍记录新事件，复制使用当前筛选条件。
@@ -261,14 +261,14 @@ bash scripts/test-wsl.sh --cached --trust-bundled --strict
 
 ### 内核与窗口测试
 
-需联网下载内核与 Geo 数据，或预先放在测试数据目录下。窗口测试需要 xvfb、xauth、dbus-run-session 和中文字体。下列命令只在子 shell 中切换 XDG 目录。
+需联网下载内核与 Geo 数据，或预先放在测试数据目录下。窗口测试需要 xvfb、xauth、dbus-run-session 和中文字体。设置 `FREECAT_TEST_INPUT=1` 时还需要 xdotool，用于验证浅色与深色主题的侧栏键盘焦点、端口按钮和剪贴板。请只在专用 Xvfb 显示上启用这一项。下列命令只在子 shell 中切换 XDG 目录。
 
 ```sh
 make tests ui-check
 (
   export FREECAT_TEST_HOME="$(mktemp -d)"
   export XDG_CONFIG_HOME="$FREECAT_TEST_HOME" XDG_DATA_HOME="$FREECAT_TEST_HOME"
-  ./build/tests --core && GDK_BACKEND=x11 dbus-run-session -- xvfb-run -a ./build/ui-check
+  ./build/tests --core && FREECAT_TEST_INPUT=1 GDK_BACKEND=x11 dbus-run-session -- xvfb-run -a ./build/ui-check
 )
 ```
 
