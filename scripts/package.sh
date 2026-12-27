@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+umask 022
 cd "$(dirname "$0")/.."
 arch=$(dpkg --print-architecture)
 version=2.5.0
@@ -40,7 +41,9 @@ components="$stage/usr/share/freecat"
 mkdir -p "$stage/usr/lib/freecat" "$components"
 kernel_gz="$component_cache/mihomo-linux-${mihomo_arch}-v1.19.35.gz"
 kernel_url="https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-linux-${mihomo_arch}-v1.19.35.gz"
-download "$kernel_url" "$kernel_gz"
+if ! [ -f "$kernel_gz" ] || ! printf '%s  %s\n' "$mihomo_hash" "$kernel_gz" | sha256sum --check --status; then
+  download "$kernel_url" "$kernel_gz"
+fi
 if ! printf '%s  %s\n' "$mihomo_hash" "$kernel_gz" | sha256sum --check --status; then
   rm -f "$kernel_gz" "$kernel_gz.aria2"
   download "$kernel_url" "$kernel_gz"
@@ -75,6 +78,9 @@ geosite.dat GeoSite.dat
 GeoLite2-ASN.mmdb ASN.mmdb
 EOF
 
+bash scripts/mihomo-source.sh "$arch" "$stage/usr/lib/freecat/mihomo" \
+  "$component_cache" "$dir" "$stage/usr/share/doc/freecat/mihomo" "$version"
+
 install -Dm755 build/freecat "$stage/usr/bin/freecat"
 strip "$stage/usr/bin/freecat"
 install -Dm644 assets/freecat.desktop "$stage/usr/share/applications/freecat.desktop"
@@ -96,5 +102,5 @@ dpkg-deb --root-owner-group -Zgzip --build "$stage" "$out"
 dpkg-deb --contents "$out"
 (cd "$dir" && sha256sum "${out##*/}" > "${out##*/}.sha256")
 source="FreeCat-native-source-${version}.tar.gz"
-tar czf "$dir/$source" Makefile README.md .gitignore src/*.hpp src/freecat.cpp tests/*.cpp tests/local-route.py tests/local-tun.py tests/inspect-profile.py tests/route-speed.py assets/freecat.desktop assets/freecat.svg scripts/package.sh scripts/test-wsl.sh docs/overview.png docs/dark.png
+tar czf "$dir/$source" Makefile README.md .gitignore src/*.hpp src/freecat.cpp tests/*.cpp tests/local-route.py tests/local-tun.py tests/inspect-profile.py tests/route-speed.py tests/package.sh assets/freecat.desktop assets/freecat.svg scripts/package.sh scripts/test-wsl.sh scripts/mihomo-source.sh scripts/rebuild-mihomo.sh scripts/mihomo-notices.py scripts/mihomo-credits.txt docs/overview.png docs/dark.png
 (cd "$dir" && sha256sum "$source" > "$source.sha256")

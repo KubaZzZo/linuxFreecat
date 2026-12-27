@@ -1,0 +1,38 @@
+#!/bin/bash
+# Inspect a freshly built local package and its corresponding-source assets.
+set -euo pipefail
+export LC_ALL=C
+cd "${1:-dist/2.5.0}"
+arch=$(dpkg --print-architecture)
+deb=freecat_2.5.0_$arch.deb
+native=FreeCat-native-source-2.5.0.tar.gz
+name=Mihomo-v1.19.35-linux-$arch-source
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+for file in "$deb" "$native" "$name.tar.gz"; do
+  test "$(sha256sum "$file")" = "$(cat "$file.sha256")"
+done
+dpkg-deb -x "$deb" "$work"
+tar -xzf "$name.tar.gz" -C "$work"
+tar -xzf "$native" -C "$work"
+docs=$work/usr/share/doc/freecat/mihomo
+for file in README COPYING NOTICES buildinfo binary.sha256; do
+  cmp "$work/$name/$file" "$docs/$file"
+done
+grep -Fq "https://github.com/KubaZzZo/linuxFreecat/releases/download/v2.5.0/$name.tar.gz" "$docs/README"
+grep -Fq 'Version 3, 29 June 2007' "$docs/COPYING"
+grep -Fq 'Copyright (c) 2016 xtaci' "$docs/NOTICES"
+grep -Fq 'Iglou.eu' "$docs/NOTICES"
+grep -Fq 'The Go Authors' "$docs/NOTICES"
+(cd "$work/usr/lib/freecat" && sha256sum -c "$docs/binary.sha256")
+cmp "$work/scripts/rebuild-mihomo.sh" "$work/$name/rebuild.sh"
+for file in mihomo-source.sh mihomo-credits.txt mihomo-notices.py; do
+  test -s "$work/scripts/$file"
+done
+cd "$work/$name"
+sha256sum --quiet -c SHA256SUMS
+# The offline rebuild must reject changed inputs before running the compiler.
+printf 'changed' >> ca-certificates.crt
+if bash rebuild.sh > "$work/tamper.log" 2>&1; then exit 1; fi
+grep -q 'ca-certificates.crt: FAILED' "$work/tamper.log"
+echo 'Package, source, notices and corruption checks passed'

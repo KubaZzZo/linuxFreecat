@@ -223,10 +223,27 @@ make freecat tests
 ./build/tests
 ./build/freecat
 # 可选，生成 Debian 安装包和源码包，输出到 dist/2.5.0/
+sudo apt install git curl python3
 make package
+bash tests/package.sh
 ```
 
 Debian 包构建需要联网下载 Mihomo 和 Geo 资源，并在打包前逐个校验 SHA-256。安装后的首次启动使用包内组件，不需要再次下载它们。若构建机安装了 `aria2`，脚本会并行分段下载并将资源缓存到 `build/package-components/`。中断后重跑 `make package` 可以续传。
+
+### Mihomo 对应源码
+
+安装包使用 [MetaCubeX 发布的 Mihomo v1.19.35](https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.35)。许可证、第三方声明、构建记录和对应源码获取说明位于 `/usr/share/doc/freecat/mihomo/`。这些许可适用于内核及其相应组件，Geo 数据需单独核实。
+
+打包脚本会从提交 `af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0` 导出源码，恢复官方构建时嵌入的 CA 证书集合，收集 Go 模块源码和含源码的 MetaCubeX Go 1.26.12 工具链。构建需要可执行的 Linux 临时目录，建议预留 6 GiB，可用 `TMPDIR` 指定。脚本会解开新生成的源码包，在空缓存中重建内核。只有重建产物与包内内核逐字节一致，才会继续生成 deb。
+
+发布时请将 `Mihomo-v1.19.35-linux-amd64-source.tar.gz` 和同名 `.sha256` 文件与 amd64 安装包、FreeCat 源码及其校验文件一并上传到 [v2.5.0 Release](https://github.com/KubaZzZo/linuxFreecat/releases/tag/v2.5.0)。获取这两个文件后，可在 Linux amd64 下离线复核。
+
+```sh
+sha256sum -c Mihomo-v1.19.35-linux-amd64-source.tar.gz.sha256
+tar xzf Mihomo-v1.19.35-linux-amd64-source.tar.gz
+cd Mihomo-v1.19.35-linux-amd64-source
+bash rebuild.sh
+```
 
 ## 隔离集成测试
 
