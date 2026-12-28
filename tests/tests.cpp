@@ -396,6 +396,28 @@ external-controller: 0.0.0.0:4444
   assert(measure({4, 170, 180}) == 170);
   assert(measure({145, 410, 0}) == 278);
   assert(measure({185, 0}) == 185);
+  {
+    map<string, string> providers{{"ProviderNode", "Provider"}};
+    int calls = 0;
+    auto result = Client::probeDelay("ProviderNode", {}, [&](string path) {
+      ++calls;
+      assert(path.find("/providers/proxies/Provider/ProviderNode/healthcheck") == 0);
+      bool primary = path.find("gstatic") != string::npos;
+      return parse(primary ? R"({"delay":41,"__freecat_alive":false})"
+                           : R"({"delay":73,"__freecat_alive":true})");
+    }, {}, nullptr, &providers);
+    assert(calls == 3 && result.at("ProviderNode") == 73 &&
+           result.targets[0].at("ProviderNode") == 0 &&
+           result.targets[1].at("ProviderNode") == 73);
+  }
+  {
+    int calls = 0;
+    auto result = Client::probeDelay("node", {}, [&](string) {
+      if (++calls == 1) return parse(R"({"delay":42})");
+      throw TransportError(CURLE_OPERATION_TIMEDOUT);
+    });
+    assert(calls == 2 && result.at("node") == 42);
+  }
   assert(Client::latestLatency(parse(R"({"history":[{}]})").get()).delay == -1);
   assert(Client::latestLatency(parse(R"({"history":[{"delay":4294967301}]})").get()).delay == -1);
   auto zero = Client::probeDelay("node", {}, [](string path) {

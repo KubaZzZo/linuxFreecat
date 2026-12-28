@@ -578,6 +578,18 @@ int main(int argc, char **argv) {
     assert(!w.watch.confirming && !w.job.valid() && !w.routeTest.valid());
     assert(w.client.delays.at("Local") == 96);
     assert(w.client.quality.recent("Local", time(nullptr)).size() == 2);
+    w.staleRouteTest = false;
+    promise<int> olderFailure;
+    w.routeTest = olderFailure.get_future();
+    promise<Client::Measurements> failedManual;
+    w.testing = failedManual.get_future();
+    w.testGeneration = w.client.generation;
+    w.testNode = "Local";
+    failedManual.set_value({{"Local", 0}});
+    w.finishTest();
+    olderFailure.set_value(11);
+    w.monitorRoute(251);
+    assert(!w.routeTest.valid() && w.client.delays.at("Local") == 0);
     w.client.quality = move(previousQuality);
     w.client.options.tun = priorTun;
     current = priorNode;

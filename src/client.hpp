@@ -117,7 +117,9 @@ struct Client {
   map<string, Group> groups;
   map<string, int> delays;
   map<string, string> latencyIds;
+  map<string, string> providerByNode;
   map<string, gint64> measuredAt; // Ignore history through this Unix time in microseconds.
+  map<string, gint64> blockedLatencyUntil;
   set<string> pendingBatch;
   RouteHistory quality;
   fs::path historyPath = data / "route-history-v1.txt";
@@ -797,6 +799,7 @@ struct Client {
     }
     delays.clear();
     measuredAt.clear();
+    blockedLatencyUntil.clear();
     switchGuards.clear();
     ++generation;
   }
@@ -955,6 +958,11 @@ public:
   }
   void acceptLatency(const string &name, LatencySample sample) {
     if (sample.delay < 0 || pendingBatch.count(name)) return;
+    auto blocked = blockedLatencyUntil.find(name);
+    if (blocked != blockedLatencyUntil.end()) {
+      if (g_get_real_time() < blocked->second) return;
+      blockedLatencyUntil.erase(blocked);
+    }
     auto last = measuredAt.find(name);
     if (last != measuredAt.end() && sample.measured <= last->second) return;
     delays[name] = sample.delay;
@@ -964,12 +972,30 @@ public:
     if (cancelled) {
       // Even an aborted controller request may have updated Mihomo's history.
       auto now = g_get_real_time();
-      for (const auto &name : pendingBatch) measuredAt[name] = now;
+      for (const auto &name : pendingBatch) {
+        measuredAt[name] = now;
+        blockedLatencyUntil[name] = now + 6250 * 1000LL;
+      }
     }
     pendingBatch.clear();
   }
   void list() {
     auto j = api("/proxies");
+    providerByNode.clear();
+    auto providerList = api("/providers/proxies");
+    auto allProviders = field(providerList.get(), "providers");
+    if (json_object_is_type(allProviders, json_type_object)) {
+      json_object_object_foreach(allProviders, provider, item) {
+        if (string(provider) == "default") continue;
+        auto nodes = field(item, "proxies");
+        if (!json_object_is_type(nodes, json_type_array)) continue;
+        for (size_t i = 0; i < json_object_array_length(nodes); ++i) {
+          auto node = json_object_array_get_idx(nodes, i);
+          auto name = val(node, "name");
+          if (!name.empty()) providerByNode[name] = provider;
+        }
+      }
+    }
     updateProxies(field(j.get(), "proxies"));
   }
   void updateProxies(J all) {
@@ -991,6 +1017,7 @@ public:
       if (current != ids.end() && current->second == id) continue;
       delays.erase(name);
       measuredAt.erase(name);
+      blockedLatencyUntil.erase(name);
       pendingBatch.erase(name);
     }
     latencyIds = move(ids);
@@ -1255,13 +1282,22 @@ public:
     return {};
   }
   using DelayGet = function<Json(string)>;
-  static int probeTarget(const string &name, const string &url, int timeout, const DelayGet &get) {
-    auto path = "/proxies/" + escape(name) + "/delay?timeout=" + to_string(timeout) +
-                "&expected=204&url=" + escape(url);
+  using ProviderLookup = function<string(const string &)>;
+  static int probeTarget(const string &name, const string &url, int timeout,
+                         const DelayGet &get, const string &provider = {}) {
+    auto path = provider.empty()
+                    ? "/proxies/" + escape(name) + "/delay?timeout=" + to_string(timeout)
+                    : "/providers/proxies/" + escape(provider) + "/" + escape(name) +
+                          "/healthcheck?timeout=" + to_string(timeout);
+    path += "&expected=204&url=" + escape(url);
     try {
       auto reply = get(path);
       int delay = readDelay(reply.get());
       if (delay < 0) throw Error("控制器返回的延迟无效");
+      auto alive = field(reply.get(), "__freecat_alive");
+      if (json_object_is_type(alive, json_type_boolean) &&
+          !json_object_get_boolean(alive))
+        return 0;
       return delay;
     } catch (const HttpError &e) {
       if (e.status == 503) return -2;
@@ -1272,41 +1308,107 @@ public:
   // Compare samples for the same URL only. Repeat probes share the original
   // timeout budget and never turn a successful measurement into a timeout.
   static int measureTarget(const string &name, const string &url, int timeout,
-                           const DelayGet &get, const atomic<gint64> *deadline = nullptr) {
+                           const DelayGet &get, const atomic<gint64> *deadline = nullptr,
+                           const string &provider = {}) {
     const auto end = g_get_monotonic_time() + timeout * 1000LL;
-    int first = probeTarget(name, url, timeout, get);
+    int first = probeTarget(name, url, timeout, get, provider);
     if (first <= 0) return first;
 
-    auto repeat = [&] {
+    auto repeat = [&]() -> optional<int> {
       int remaining = (end - g_get_monotonic_time()) / 1000;
-      if (quitting || (deadline && deadline->load() <= 0) || remaining < first) return -1;
-      return probeTarget(name, url, remaining, get);
+      if (quitting || (deadline && deadline->load() <= 0) || remaining < first)
+        return {};
+      try {
+        return probeTarget(name, url, remaining, get, provider);
+      } catch (const TransportError &e) {
+        if (e.code == CURLE_ABORTED_BY_CALLBACK || e.code == CURLE_OPERATION_TIMEDOUT ||
+            e.code == CURLE_COULDNT_CONNECT || e.code == CURLE_COULDNT_RESOLVE_HOST)
+          return {};
+        throw;
+      }
     };
-    int second = repeat();
-    if (second <= 0) return first;
+    auto secondSample = repeat();
+    if (!secondSample || *secondSample <= 0) return first;
+    int second = *secondSample;
     int low = min(first, second), high = max(first, second);
     // Ignore small absolute differences on very fast routes. For larger
     // discrepancies use the median of three to reject a single outlier.
     if (high - low > max(10, low / 5)) {
-      int third = repeat();
-      if (third > 0) return clamp(third, low, high);
+      auto thirdSample = repeat();
+      if (thirdSample && *thirdSample > 0) return clamp(*thirdSample, low, high);
     }
     return (first + second + 1) / 2;
   }
   static DelayGet delayController(const string &key, const atomic<gint64> *deadline = nullptr) {
     return [key, deadline](string path) {
-      return parse(request(local + path, "GET", "", "Authorization: Bearer " + key,
-                           false, "FlClash", 0, false, deadline).data);
+      auto timeoutAt = path.find("timeout=");
+      gint64 requestEnd = G_MAXINT64;
+      if (timeoutAt != string::npos)
+        requestEnd = g_get_monotonic_time() + stoll(path.substr(timeoutAt + 8)) * 1000LL;
+      atomic<gint64> localDeadline(requestEnd);
+      if (deadline) localDeadline = min(requestEnd, deadline->load());
+      auto reply = parse(request(local + path, "GET", "", "Authorization: Bearer " + key,
+                                 false, "FlClash", 0, false, &localDeadline)
+                             .data);
+      auto marker = path.find("/delay?");
+      auto providerMarker = path.find("/healthcheck?");
+      auto end = marker != string::npos ? marker : providerMarker;
+      if (end == string::npos) return reply;
+      auto prefix = path.substr(0, end);
+      string infoPath;
+      if (providerMarker != string::npos) {
+        auto base = string("/providers/proxies/");
+        if (prefix.rfind(base, 0) == 0) {
+          auto rest = prefix.substr(base.size());
+          auto slash = rest.find('/');
+          if (slash != string::npos)
+            infoPath = base + rest.substr(0, slash) + "/" + rest.substr(slash + 1);
+        }
+      } else {
+        auto base = string("/proxies/");
+        if (prefix.rfind(base, 0) == 0)
+          infoPath = base + prefix.substr(base.size());
+      }
+      if (infoPath.empty()) return reply;
+      Json info;
+      try {
+        info = parse(request(local + infoPath, "GET", "",
+                             "Authorization: Bearer " + key, false, "FlClash", 0,
+                             false, &localDeadline)
+                         .data);
+      } catch (const Error &) {
+        return reply;
+      }
+      auto query = path.find("&url=");
+      if (query == string::npos) return reply;
+      auto url = unescape(path.substr(query + 5));
+      auto extra = field(info.get(), "extra");
+      auto target = json_object_is_type(extra, json_type_object)
+                        ? field(extra, url.c_str())
+                        : nullptr;
+      auto alive = target && json_object_is_type(target, json_type_object)
+                       ? field(target, "alive")
+                       : nullptr;
+      if (json_object_is_type(alive, json_type_boolean))
+        json_object_object_add(reply.get(), "__freecat_alive",
+                               json_object_new_boolean(json_object_get_boolean(alive)));
+      return reply;
     };
   }
-  static int routeDelay(const string &key, const string &name, int round, Network net) {
-    return measureTarget(name, net.url(round), routeTimeout, delayController(key));
+  static int routeDelay(const string &key, const string &name, int round, Network net,
+                        const ProviderLookup &provider = {}) {
+    auto source = provider ? provider(name) : string{};
+    return measureTarget(name, net.url(round), routeTimeout, delayController(key), nullptr,
+                         source);
   }
-  static Probe routeProbe(const string &key, Network net = {}) {
+  static Probe routeProbe(const string &key, Network net = {},
+                          const ProviderLookup &provider = {}) {
     auto deadline = make_shared<atomic<gint64>>(G_MAXINT64);
-    return [deadline, net, get = delayController(key, deadline.get())](const string &name, int round) {
+    return [deadline, net, provider, get = delayController(key, deadline.get())](
+               const string &name, int round) {
       try {
-        int delay = probeTarget(name, net.url(round), routeTimeout, get);
+        auto source = provider ? provider(name) : string{};
+        int delay = probeTarget(name, net.url(round), routeTimeout, get, source);
         if (delay > 0) {
           gint64 open = G_MAXINT64;
           deadline->compare_exchange_strong(open, g_get_monotonic_time() + 180000);
@@ -1320,7 +1422,11 @@ public:
   }
   void pickRoute(const Options &route, const map<string, string> &hosts,
                  bool force = false, bool staging = false, bool recovery = false) {
-    selectRoute(route, hosts, force, routeProbe(secret, route.net), staging, recovery);
+    auto provider = [this](const string &name) {
+      auto it = providerByNode.find(name);
+      return it == providerByNode.end() ? string{} : it->second;
+    };
+    selectRoute(route, hosts, force, routeProbe(secret, route.net, provider), staging, recovery);
   }
   void selectRoute(const Options &route, const map<string, string> &hosts,
                    bool force, const Probe &probe, bool staging = false, bool recovery = false) {
@@ -1433,7 +1539,8 @@ public:
   }
   static Measurements probeDelay(const string &node, const vector<string> &members,
                                  const DelayGet &get, const Network &net = {},
-                                 const atomic<gint64> *deadline = nullptr) {
+                                 const atomic<gint64> *deadline = nullptr,
+                                 const map<string, string> *providers = nullptr) {
     const bool batch = node.empty();
     const size_t count = batch ? members.size() : 1;
     vector<array<int, 2>> samples(count, {-1, -1});
@@ -1445,13 +1552,17 @@ public:
         const string &name = batch ? members[index] : node;
         try {
           for (int target : {0, 1}) {
-            int ms = measureTarget(name, net.url(target), 6000, get, deadline);
+            string provider;
+            if (providers) {
+              auto it = providers->find(name);
+              if (it != providers->end()) provider = it->second;
+            }
+            int ms = measureTarget(name, net.url(target), 6000, get, deadline, provider);
             samples[index][target] = ms;
             if ((!batch && ms > 0) || quitting || (deadline && deadline->load() <= 0)) break;
           }
         } catch (...) {
-          next = count;
-          throw;
+          if (!batch) throw;
         }
       }
     };
@@ -1484,6 +1595,8 @@ public:
     groups.clear();
     protocols.clear();
     latencyIds.clear();
+    providerByNode.clear();
+    blockedLatencyUntil.clear();
     pendingBatch.clear();
     delays.clear();
     measuredAt.clear();

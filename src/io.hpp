@@ -13,6 +13,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <sys/file.h>
 #include <sys/prctl.h>
@@ -90,6 +91,13 @@ string findBin(const char *name) {
 string escape(const string &s) {
   auto p = curl_easy_escape(nullptr, s.c_str(), s.size());
   string t = p ? p : "";
+  curl_free(p);
+  return t;
+}
+string unescape(const string &s) {
+  int length = 0;
+  auto p = curl_easy_unescape(nullptr, s.c_str(), s.size(), &length);
+  string t = p ? string(p, length) : "";
   curl_free(p);
   return t;
 }

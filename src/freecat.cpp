@@ -466,10 +466,14 @@ struct Window {
         log("节点检测失败，10 秒后更换测速地址复查", "WARN");
       return;
     }
-    if (node.empty() || testing.valid() || now < watch.next) return;
+    if (node.empty() || testNodes.count(node) || now < watch.next) return;
     staleRouteTest = false;
+    auto provider = [this](const string &name) {
+      auto it = client.providerByNode.find(name);
+      return it == client.providerByNode.end() ? string{} : it->second;
+    };
     routeTest = async(launch::async, Client::routeDelay, client.secret, node,
-                      watch.confirming ? 1 : 0, client.options.net);
+                      watch.confirming ? 1 : 0, client.options.net, provider);
   }
   W atLogin, autoConnect, diagnose, diagnosis;
   W relayBox, relayButton, exitStatus, autoRoute, retryRoute;
@@ -889,6 +893,7 @@ struct Window {
   shared_ptr<atomic<gint64>> testDeadline;
   unsigned long testGeneration = 0;
   string testNode, testGroup;
+  set<string> testNodes;
   bool ignoreHistory = false;
   void measure(string n) {
     if (job.valid() || testing.valid() || !client.pid)
@@ -900,15 +905,23 @@ struct Window {
         n.empty() ? client.groups.at(groupName).names : vector<string>{};
     members.erase(remove_if(members.begin(), members.end(), subscriptionNotice), members.end());
     client.pendingBatch.insert(members.begin(), members.end());
+    testNodes.clear();
+    if (n.empty())
+      testNodes.insert(members.begin(), members.end());
+    else
+      testNodes.insert(n);
+    if (!watch.node.empty() && testNodes.count(watch.node))
+      staleRouteTest = true;
     testGeneration = client.generation;
     testNode = n;
     testGroup = groupName;
     ignoreHistory = history.valid();
     testDeadline = make_shared<atomic<gint64>>(G_MAXINT64);
     testing = async(launch::async, [n, members = move(members), key = client.secret,
-                                    net = client.options.net, deadline = testDeadline] {
+                                    net = client.options.net, providers = client.providerByNode,
+                                    deadline = testDeadline] {
       return Client::probeDelay(n, members, Client::delayController(key, deadline.get()),
-                                net, deadline.get());
+                                net, deadline.get(), &providers);
     });
     toast(n.empty() ? "整组测速中…" : "节点测速中…");
     resizePending = true;
@@ -922,15 +935,16 @@ struct Window {
     testDeadline.reset();
     try {
       auto results = testing.get();
+      testNodes.clear();
       if (testNode.empty()) client.finishBatch(cancelled);
       if (!cancelled && client.pid && testGeneration == client.generation) {
         int ok = 0;
         // A manual test can finish while a previous background check is pending.
         // Do not let that check replace a newer measurement or trigger failover.
         auto watched = results.find(watch.node);
-        if (watched != results.end() && watched->second > 0) {
+        if (watched != results.end()) {
           staleRouteTest = true;
-          watch.result(true, monotonicSeconds());
+          if (watched->second > 0) watch.result(true, monotonicSeconds());
         }
         client.recordDelays(results);
         for (int target : {0, 1}) {
@@ -953,6 +967,7 @@ struct Window {
         nextHistory = time(nullptr) + 15;
       }
     } catch (const exception &e) {
+      testNodes.clear();
       if (testNode.empty()) client.finishBatch(true);
       if (!cancelled && client.pid && testGeneration == client.generation)
         toast(string("测速请求失败 · ") + e.what(), "WARN");
