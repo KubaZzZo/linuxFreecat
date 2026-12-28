@@ -733,14 +733,14 @@ dns: {enable: true}
                                      {"本地 🐈 #1", "loopback"}};
       auto measure = [](const string &name, int) { return name == "本地 🐈 #1" ? 15 : 0; };
       try {
-        c.selectRoute("rule", candidates, false, measure);
+        c.selectRoute(c.options, candidates, false, measure);
         assert(false);
       } catch (const Error &) {}
       assert(c.groups.at("Route").current == "REJECT");
       assert(c.delays.at("first") == 0 && c.delays.at("second") == 0);
       c.stop();
       c.startSession();
-      c.selectRoute("rule", candidates, false, measure);
+      c.selectRoute(c.options, candidates, false, measure);
       assert(c.groups.at("Route").current == "本地 🐈 #1");
       assert(c.quality.recent("本地 🐈 #1", time(nullptr)).size() == 1);
       c.list();
@@ -751,11 +751,11 @@ dns: {enable: true}
       {
         auto saved = c.selections;
         map<string,string> eligible{{"first","gw1"},{"本地 🐈 #1","gw2"}};
-        c.selectRoute("rule", eligible, false, [](const string &n,int){return n=="first"?30:0;});
+        c.selectRoute(c.options, eligible, false, [](const string &n,int){return n=="first"?30:0;});
         assert(c.groups.at("Route").current == "first" && c.selections == saved);
-        c.selectRoute("rule", eligible, false, [](const string &,int){return 25;});
+        c.selectRoute(c.options, eligible, false, [](const string &,int){return 25;});
         assert(c.groups.at("Route").current == "本地 🐈 #1" && c.selections == saved);
-        c.selectRoute("rule", eligible, true, [](const string &name, int) {
+        c.selectRoute(c.options, eligible, true, [](const string &name, int) {
           assert(name == "first");
           return 120;
         }, false, true);
@@ -858,6 +858,67 @@ dns: {enable: true}
     { Client disabled; assert(!disabled.automatic()); }
     save(data / "settings.json", R"({"trusted_endpoint_version":"older"})");
     { Client changed; assert(!changed.automatic()); }
+    {
+      Client first;
+      Group group{"DIRECT", {"a", "b", "c", "d", "e", "f"}, true};
+      first.groups["Main"] = first.groups["GLOBAL"] = group;
+      map<string, string> hosts;
+      for (auto &name : group.names) hosts[name] = name;
+      auto failedWave = [&](const Options &route) {
+        first.delays.clear();
+        try {
+          first.selectRoute(route, hosts, true, [](const string &, int) { return 0; }, true);
+          assert(false);
+        } catch (const Client::NoRoute &) {}
+        return first.delays;
+      };
+      auto original = first.options;
+      original.preferOriginal = true;
+      auto bundled = original;
+      bundled.preferOriginal = false;
+      auto file = bundled;
+      file.fallbackVersion = "fixture";
+      auto global = original;
+      global.mode = "global";
+      const map<string, int> front{{"a", 0}, {"b", 0}, {"c", 0}};
+      const map<string, int> back{{"d", 0}, {"e", 0}, {"f", 0}};
+      assert(failedWave(original) == front);
+      assert(failedWave(bundled) == front);
+      assert(failedWave(original) == back);
+      assert(failedWave(global) == front);
+      assert(failedWave(file) == front);
+      assert(failedWave(bundled) == back);
+    }
+    {
+      Client c;
+      auto proxies = parse(R"({"a":{"type":"Http","id":"one","history":[
+          {"time":"2025-01-01T00:00:00.123456789Z","delay":0}]},"b":{"type":"Http"}})");
+      c.updateProxies(proxies.get());
+      assert(c.delays.at("a") == 0 && c.measuredAt.at("a") == 1735689600123456LL);
+      auto batch = Client::probeDelay("", {"a"}, [](string path) {
+        if (path.find("gstatic") == string::npos) throw HttpError(504);
+        return parse(R"({"delay":37})");
+      });
+      c.recordDelays(batch);
+      c.updateProxies(proxies.get());
+      assert(c.delays.at("a") == 37);
+      auto measured = c.measuredAt.at("a");
+      c.acceptLatency("a", {0, measured});
+      assert(c.delays.at("a") == 37);
+      c.acceptLatency("a", {51, measured + 1});
+      c.updateProxies(proxies.get());
+      assert(c.delays.at("a") == 51);
+
+      c.pendingBatch = {"a", "b"};
+      c.updateProxies(parse(R"({"a":{"type":"Http","id":"one"},
+          "b":{"type":"Http","history":[{"delay":12}]}})").get());
+      assert(c.delays.at("a") == 51 && !c.delays.count("b"));
+      c.finishBatch(true);
+      c.acceptLatency("b", {12, c.measuredAt.at("b")});
+      assert(!c.delays.count("b"));
+      c.updateProxies(parse(R"({"a":{"type":"Http","id":"two"}})").get());
+      assert(c.delays.empty() && c.measuredAt.empty());
+    }
     {
       Client first;
       first.options.mode = "rule";
@@ -1020,6 +1081,15 @@ dns: {enable: true}
     withEndpoint.insert(withEndpoint.find("proxy-groups:"),
         " - {name: Probe, type: http, server: 127.0.0.1, port: 13334}\n");
     c.apply(c.options, withEndpoint);
+    c.recordDelays({{"Probe", 29}});
+    c.list();
+    assert(c.delays.at("Probe") == 29);
+    c.apply(c.options, withEndpoint);
+    assert(c.delays.at("Probe") == 29);
+    auto changedEndpoint = withEndpoint;
+    changedEndpoint.replace(changedEndpoint.find("13334"), 5, "13335");
+    c.apply(c.options, changedEndpoint);
+    assert(!c.delays.count("Probe") && !c.measuredAt.count("Probe"));
     auto memberBefore = c.memberId("Probe");
     auto historyBefore = c.quality.ids.at("Probe");
     c.configureNetwork(advanced);

@@ -898,6 +898,7 @@ struct Window {
     auto members =
         n.empty() ? client.groups.at(groupName).names : vector<string>{};
     members.erase(remove_if(members.begin(), members.end(), subscriptionNotice), members.end());
+    client.pendingBatch.insert(members.begin(), members.end());
     testGeneration = client.generation;
     testNode = n;
     testGroup = groupName;
@@ -918,6 +919,7 @@ struct Window {
       return;
     bool cancelled = testDeadline && !testDeadline->load();
     testDeadline.reset();
+    if (testNode.empty()) client.finishBatch(cancelled);
     try {
       auto results = testing.get();
       if (!cancelled && client.pid && testGeneration == client.generation) {
@@ -1394,8 +1396,7 @@ struct Window {
   struct RouteSample {
     vector<string> path;
     map<string, string> choices;
-    int delay = -1;
-    time_t measured = 0;
+    Client::LatencySample latency;
   };
   future<RouteSample> history;
   unsigned long historyGeneration = 0;
@@ -1408,10 +1409,7 @@ struct Window {
         if (!ignoreHistory && client.pid && historyGeneration == client.generation &&
             sample.path == client.currentPath() && !sample.path.empty()) {
           auto name = sample.path.back();
-          auto last = client.measuredAt.find(name);
-          if (sample.delay >= 0 && !watch.confirming &&
-              (last == client.measuredAt.end() || sample.measured > last->second))
-            client.delays[name] = sample.delay;
+          if (!watch.confirming) client.acceptLatency(name, sample.latency);
           for (auto &[groupName, choice] : sample.choices) {
             auto &g = client.groups.at(groupName);
             if (find(g.names.begin(), g.names.end(), choice) != g.names.end())
@@ -1431,7 +1429,7 @@ struct Window {
     nextHistory = time(nullptr) + 15;
     ignoreHistory = false;
     history = async(launch::async, [path = client.currentPath(), key = client.secret] {
-      RouteSample sample{path, {}};
+      RouteSample sample{path, {}, {}};
       for (size_t i = 0; i < path.size(); ++i) {
         auto j = parse(request(local + "/proxies/" + escape(path[i]), "GET", "",
                                "Authorization: Bearer " + key).data);
@@ -1442,15 +1440,7 @@ struct Window {
             break;
           }
         } else {
-          auto h = field(j.get(), "history");
-          if (json_object_is_type(h, json_type_array) && json_object_array_length(h)) {
-            auto latest = json_object_array_get_idx(h, json_object_array_length(h) - 1);
-            sample.delay = num(latest, "delay");
-            if (auto at = g_date_time_new_from_iso8601(val(latest, "time").c_str(), nullptr)) {
-              sample.measured = g_date_time_to_unix(at);
-              g_date_time_unref(at);
-            }
-          }
+          sample.latency = Client::latestLatency(j.get());
         }
       }
       return sample;

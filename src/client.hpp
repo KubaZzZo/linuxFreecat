@@ -36,10 +36,11 @@ struct Client {
     if (body.empty()) return {};
     return sha(sha(email) + sha(body) + endpointVersion());
   }
-  string routeSource() const {
-    if (options.preferOriginal) return "original";
-    return options.fallbackVersion.empty() ? "bundled" : options.fallbackVersion;
+  static string routeSource(const Options &route) {
+    if (route.preferOriginal) return "original";
+    return route.fallbackVersion.empty() ? "bundled" : route.fallbackVersion;
   }
+  string routeSource() const { return routeSource(options); }
   void rememberRoute(const string &name) {
     if (!automatic() || !matched.count(name) || !memberIds.count(name)) return;
     try {
@@ -89,8 +90,8 @@ struct Client {
     } catch (const exception &) {} // The ordinary startup path validates the profile.
   }
   map<string, string> matched;
-  // Keep search progress across core restarts, separately for rule and GLOBAL.
-  array<size_t, 2> routeAttempts{};
+  // Keep each mode and endpoint source's search progress across core restarts.
+  map<pair<string, string>, size_t> routeAttempts;
   bool automatic() const { return !externalSnapshot && bool(options.trojanHosts); }
   static string endpointVersion() {
     static const string id = sha(bundledEndpoints);
@@ -115,7 +116,9 @@ struct Client {
   Desktop desktop;
   map<string, Group> groups;
   map<string, int> delays;
-  map<string, time_t> measuredAt;
+  map<string, string> latencyIds;
+  map<string, gint64> measuredAt; // Ignore history through this Unix time in microseconds.
+  set<string> pendingBatch;
   RouteHistory quality;
   fs::path historyPath = data / "route-history-v1.txt";
   Json settings;
@@ -589,6 +592,9 @@ struct Client {
         bool(num(j, "allow-lan")) != want.lan || !field(tun, "enable") ||
         bool(num(tun, "enable")) != want.tun)
       throw Error("内核模式、端口或网络设置不匹配");
+    memberIds.clear();
+    for (const auto &[name, endpoint] : catalog.endpoints)
+      memberIds[name] = sha(name + '\0' + endpoint);
     list();
     for (auto &name : catalog.groups)
       if (!groups.count(name)) throw Error("未加载全部策略组");
@@ -616,9 +622,6 @@ struct Client {
           throw Error("节点提供者尚未加载");
       }
     }
-    memberIds.clear();
-    for (const auto &[name, endpoint] : catalog.endpoints)
-      memberIds[name] = sha(name + '\0' + endpoint);
     auto endpoints = catalog.endpoints;
     if (!want.net.get("url0").empty() || !want.net.get("url1").empty())
       for (auto &item : endpoints) item.second += '\0' + want.net.url(0) + '\0' + want.net.url(1);
@@ -742,7 +745,7 @@ struct Client {
         if (!externalSnapshot && next.trojanHosts && !catalog.matched.empty() && relayGroup.empty() &&
             (requireSelection || !automatic() || (update && (desktop.active || next.tun)) ||
              (next.tun && !previous.tun))) {
-          pickRoute(next.mode, catalog.matched, next.net, false, true);
+          pickRoute(next, catalog.matched, false, true);
           verified = next.mode != "direct";
         }
       }
@@ -928,24 +931,66 @@ public:
       throw;
     }
   }
+  struct LatencySample {
+    int delay = -1;
+    gint64 measured = 0;
+  };
+  static LatencySample latestLatency(J proxy) {
+    auto history = field(proxy, "history");
+    if (!json_object_is_type(history, json_type_array) || !json_object_array_length(history))
+      return {};
+    auto latest = json_object_array_get_idx(history, json_object_array_length(history) - 1);
+    LatencySample sample;
+    sample.delay = num(latest, "delay");
+    if (auto at = g_date_time_new_from_iso8601(val(latest, "time").c_str(), nullptr)) {
+      sample.measured = g_date_time_to_unix(at) * G_USEC_PER_SEC + g_date_time_get_microsecond(at);
+      g_date_time_unref(at);
+    }
+    return sample;
+  }
+  void acceptLatency(const string &name, LatencySample sample) {
+    if (sample.delay < 0 || pendingBatch.count(name)) return;
+    auto last = measuredAt.find(name);
+    if (last != measuredAt.end() && sample.measured <= last->second) return;
+    delays[name] = sample.delay;
+    if (sample.measured) measuredAt[name] = sample.measured;
+  }
+  void finishBatch(bool cancelled) {
+    if (cancelled) {
+      // Even an aborted controller request may have updated Mihomo's history.
+      auto now = g_get_real_time();
+      for (const auto &name : pendingBatch) measuredAt[name] = now;
+    }
+    pendingBatch.clear();
+  }
   void list() {
     auto j = api("/proxies");
-    auto all = field(j.get(), "proxies");
+    updateProxies(field(j.get(), "proxies"));
+  }
+  void updateProxies(J all) {
     if (!json_object_is_type(all, json_type_object))
       throw Error("节点列表无效");
     ++generation;
     groups.clear();
-    delays.clear();
-    measuredAt.clear();
     protocols.clear();
+    map<string, string> ids;
+    json_object_object_foreach(all, name, proxy) {
+      protocols[name] = val(proxy, "type");
+      // Configured endpoints survive reloads. Provider members use Mihomo's instance ID.
+      auto member = memberIds.find(name);
+      ids[name] = protocols[name] + '\0' +
+                  (member == memberIds.end() ? val(proxy, "id") : member->second);
+    }
+    for (const auto &[name, id] : latencyIds) {
+      auto current = ids.find(name);
+      if (current != ids.end() && current->second == id) continue;
+      delays.erase(name);
+      measuredAt.erase(name);
+      pendingBatch.erase(name);
+    }
+    latencyIds = move(ids);
     json_object_object_foreach(all, k, v) {
-      protocols[k] = val(v, "type");
-      auto history = field(v, "history");
-      if (json_object_is_type(history, json_type_array) &&
-          json_object_array_length(history))
-        delays[k] = num(json_object_array_get_idx(
-                            history, json_object_array_length(history) - 1),
-                        "delay");
+      acceptLatency(k, latestLatency(v));
       auto a = field(v, "all");
       if (!json_object_is_type(a, json_type_array))
         continue;
@@ -1070,12 +1115,12 @@ public:
     }
   };
   void recordDelays(const Measurements &results) {
-    auto now = time(nullptr);
+    auto now = g_get_real_time();
     for (auto &[name, ms] : results) {
       delays[name] = ms;
       measuredAt[name] = now;
     }
-    quality.record(historyPath, results, now, results.targets);
+    quality.record(historyPath, results, now / G_USEC_PER_SEC, results.targets);
   }
   void recordRoute(const Measurements &results, const Network &net) {
     recordDelays(results);
@@ -1244,16 +1289,16 @@ public:
       }
     };
   }
-  void pickRoute(const string &mode, const map<string, string> &hosts, const Network &net,
+  void pickRoute(const Options &route, const map<string, string> &hosts,
                  bool force = false, bool staging = false, bool recovery = false) {
-    selectRoute(mode, hosts, force, routeProbe(secret, net), staging, recovery, net);
+    selectRoute(route, hosts, force, routeProbe(secret, route.net), staging, recovery);
   }
-  void selectRoute(const string &mode, const map<string, string> &hosts,
-                   bool force, const Probe &probe, bool staging = false, bool recovery = false,
-                   const Network &net = {}) {
+  void selectRoute(const Options &route, const map<string, string> &hosts,
+                   bool force, const Probe &probe, bool staging = false, bool recovery = false) {
+    const auto &mode = route.mode;
     if (mode == "direct" || !relayGroup.empty()) return;
     auto target = routeGroup(mode, hosts);
-    auto &attempt = routeAttempts[mode == "global"];
+    auto &attempt = routeAttempts[{mode, routeSource(route)}];
     Measurements results;
     bool keepPreference = false;
     string best;
@@ -1283,10 +1328,10 @@ public:
       best = bestRoute(group, hosts, probe, results, force, attempt, &quality, guard, first);
     } catch (...) {
       if (!results.empty() && !quitting) ++attempt;
-      if (!quitting) recordRoute(results, net);
+      if (!quitting) recordRoute(results, route.net);
       throw;
     }
-    recordRoute(results, net);
+    recordRoute(results, route.net);
     select(target, best, false, staging, keepPreference);
     if (!staging) rememberRoute(best);
     if (force) ++attempt;
@@ -1295,7 +1340,7 @@ public:
   void autoPick(bool force = false, bool recovery = false) {
     if (!pid || !automatic() || matched.empty() || options.mode == "direct" || !relayGroup.empty()) return;
     try {
-      pickRoute(options.mode, matched, options.net, force, false, recovery);
+      pickRoute(options, matched, force, false, recovery);
     } catch (const NoRoute &) {
       if (quitting) throw;
       if (options.preferOriginal || !options.fallbackVersion.empty()) {
@@ -1333,13 +1378,13 @@ public:
       api("/configs", "PATCH", object({{"mode", value}}));
     };
     if (pid && automatic() && !matched.empty() && (desktop.active || options.tun)) {
+      auto next = options;
+      next.mode = mode;
       try {
-        pickRoute(mode, matched, options.net);
+        pickRoute(next, matched);
       } catch (const NoRoute &) {
         if (quitting || (!options.preferOriginal && options.fallbackVersion.empty())) throw;
-        auto fallback = options;
-        fallback.mode = mode;
-        tryFallback(fallback, {});
+        tryFallback(next, {});
         return;
       }
     }
@@ -1412,6 +1457,8 @@ public:
     ++generation;
     groups.clear();
     protocols.clear();
+    latencyIds.clear();
+    pendingBatch.clear();
     delays.clear();
     measuredAt.clear();
   }

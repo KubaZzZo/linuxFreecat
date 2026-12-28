@@ -257,6 +257,37 @@ int main(int argc, char **argv) {
   w.finishTest();
   assert(w.client.delays.at("Local") == 87);
   {
+    auto &current = w.client.groups.at("Test").current;
+    auto priorNode = exchange(current, "Local");
+    w.testNode.clear();
+    w.testGroup = "Test";
+    w.testDeadline = make_shared<atomic<gint64>>(G_MAXINT64);
+    w.client.pendingBatch = {"Local", "DIRECT"};
+    promise<Client::Measurements> batch;
+    w.testing = batch.get_future();
+    auto cached = g_get_real_time();
+    gtk_button_clicked(GTK_BUTTON(w.batch));
+    assert(!w.testDeadline->load());
+    batch.set_exception(make_exception_ptr(TransportError(CURLE_ABORTED_BY_CALLBACK)));
+    w.finishTest();
+    assert(w.client.pendingBatch.empty());
+    auto observe = [&](gint64 at) {
+      promise<Window::RouteSample> history;
+      w.history = history.get_future();
+      w.ignoreHistory = false;
+      w.historyGeneration = w.client.generation;
+      w.nextHistory = time(nullptr) + 15;
+      history.set_value({w.client.currentPath(), {}, {0, at}});
+      w.observeLatency();
+    };
+    observe(cached);
+    assert(w.client.delays.at("Local") == 87);
+    observe(w.client.measuredAt.at("Local") + 1);
+    assert(w.client.delays.at("Local") == 0);
+    w.client.recordDelays({{"Local", 87}});
+    current = priorNode;
+  }
+  {
     promise<Client::Measurements> stale;
     w.testing = stale.get_future();
     w.testGeneration = w.client.generation + 1;
