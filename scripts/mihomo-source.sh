@@ -84,6 +84,8 @@ buildinfo records the linked modules and VCS metadata. See SHA256SUMS for inputs
 Complete corresponding source, free of charge on the same GitHub Release:
 $release/$name.tar.gz
 $release/$name.tar.gz.sha256
+The same Mihomo v1.19.35 binary can also be rebuilt from the published source at
+https://github.com/KubaZzZo/linuxFreecat/releases/tag/v2.5.0
 Verify with sha256sum -c $name.tar.gz.sha256 and extract the archive.
 On Linux $host with Git, Bash, GNU coreutils, sed, gzip and tar, enter the
 extracted directory and run bash rebuild.sh. No network access is needed.

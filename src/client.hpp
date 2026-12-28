@@ -935,13 +935,18 @@ public:
     int delay = -1;
     gint64 measured = 0;
   };
+  static int readDelay(J result) {
+    if (!json_object_is_type(field(result, "delay"), json_type_int)) return -1;
+    auto ms = num(result, "delay");
+    return ms >= 0 && ms <= 60000 ? int(ms) : -1;
+  }
   static LatencySample latestLatency(J proxy) {
     auto history = field(proxy, "history");
     if (!json_object_is_type(history, json_type_array) || !json_object_array_length(history))
       return {};
     auto latest = json_object_array_get_idx(history, json_object_array_length(history) - 1);
     LatencySample sample;
-    sample.delay = num(latest, "delay");
+    sample.delay = readDelay(latest);
     if (auto at = g_date_time_new_from_iso8601(val(latest, "time").c_str(), nullptr)) {
       sample.measured = g_date_time_to_unix(at) * G_USEC_PER_SEC + g_date_time_get_microsecond(at);
       g_date_time_unref(at);
@@ -1255,14 +1260,38 @@ public:
                 "&expected=204&url=" + escape(url);
     try {
       auto reply = get(path);
-      auto delay = num(reply.get(), "delay");
-      if (delay <= 0 || delay > 60000) throw Error("控制器返回的延迟无效");
-      return int(delay);
+      int delay = readDelay(reply.get());
+      if (delay < 0) throw Error("控制器返回的延迟无效");
+      return delay;
     } catch (const HttpError &e) {
       if (e.status == 503) return -2;
       if (e.status == 504) return 0;
       throw;
     }
+  }
+  // Compare samples for the same URL only. Repeat probes share the original
+  // timeout budget and never turn a successful measurement into a timeout.
+  static int measureTarget(const string &name, const string &url, int timeout,
+                           const DelayGet &get, const atomic<gint64> *deadline = nullptr) {
+    const auto end = g_get_monotonic_time() + timeout * 1000LL;
+    int first = probeTarget(name, url, timeout, get);
+    if (first <= 0) return first;
+
+    auto repeat = [&] {
+      int remaining = (end - g_get_monotonic_time()) / 1000;
+      if (quitting || (deadline && deadline->load() <= 0) || remaining < first) return -1;
+      return probeTarget(name, url, remaining, get);
+    };
+    int second = repeat();
+    if (second <= 0) return first;
+    int low = min(first, second), high = max(first, second);
+    // Ignore small absolute differences on very fast routes. For larger
+    // discrepancies use the median of three to reject a single outlier.
+    if (high - low > max(10, low / 5)) {
+      int third = repeat();
+      if (third > 0) return clamp(third, low, high);
+    }
+    return (first + second + 1) / 2;
   }
   static DelayGet delayController(const string &key, const atomic<gint64> *deadline = nullptr) {
     return [key, deadline](string path) {
@@ -1271,7 +1300,7 @@ public:
     };
   }
   static int routeDelay(const string &key, const string &name, int round, Network net) {
-    return probeTarget(name, net.url(round), routeTimeout, delayController(key));
+    return measureTarget(name, net.url(round), routeTimeout, delayController(key));
   }
   static Probe routeProbe(const string &key, Network net = {}) {
     auto deadline = make_shared<atomic<gint64>>(G_MAXINT64);
@@ -1407,7 +1436,6 @@ public:
                                  const atomic<gint64> *deadline = nullptr) {
     const bool batch = node.empty();
     const size_t count = batch ? members.size() : 1;
-    const bool custom = !net.get("url0").empty() || !net.get("url1").empty();
     vector<array<int, 2>> samples(count, {-1, -1});
     atomic<size_t> next = 0;
     auto run = [&] {
@@ -1415,11 +1443,9 @@ public:
         size_t index = next++;
         if (index >= count) return;
         const string &name = batch ? members[index] : node;
-        // Alternate the first target across members to balance warm connections.
-        int first = batch ? index % 2 : (custom ? 0 : 1);
         try {
-          for (int target : {first, 1 - first}) {
-            int ms = probeTarget(name, net.url(target), 6000, get);
+          for (int target : {0, 1}) {
+            int ms = measureTarget(name, net.url(target), 6000, get, deadline);
             samples[index][target] = ms;
             if ((!batch && ms > 0) || quitting || (deadline && deadline->load() <= 0)) break;
           }
@@ -1441,8 +1467,8 @@ public:
         int ms = samples[i][target];
         if (ms == -1) continue;
         results.targets[target][name] = ms;
-        auto &best = results[name];
-        if (best <= 0 || (ms > 0 && ms < best)) best = ms;
+        // Keep the primary result comparable to single tests and route checks.
+        if (target == 0 || samples[i][0] <= 0) results[name] = ms;
       }
     }
     return results;

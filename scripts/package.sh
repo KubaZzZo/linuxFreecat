@@ -3,7 +3,7 @@ set -eu
 umask 022
 cd "$(dirname "$0")/.."
 arch=$(dpkg --print-architecture)
-version=2.5.0
+version=2.5.1
 dir="dist/$version"
 mkdir -p "$dir"
 out="$dir/freecat_${version}_${arch}.deb"

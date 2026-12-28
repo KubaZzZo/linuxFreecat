@@ -885,6 +885,7 @@ struct Window {
     return it == d.end() ? -1 : it->second;
   }
   future<Client::Measurements> testing;
+  static constexpr auto delayTip = "点击测量经此线路访问 HTTPS 204 地址的延迟，优先使用主地址";
   shared_ptr<atomic<gint64>> testDeadline;
   unsigned long testGeneration = 0;
   string testNode, testGroup;
@@ -919,11 +920,18 @@ struct Window {
       return;
     bool cancelled = testDeadline && !testDeadline->load();
     testDeadline.reset();
-    if (testNode.empty()) client.finishBatch(cancelled);
     try {
       auto results = testing.get();
+      if (testNode.empty()) client.finishBatch(cancelled);
       if (!cancelled && client.pid && testGeneration == client.generation) {
         int ok = 0;
+        // A manual test can finish while a previous background check is pending.
+        // Do not let that check replace a newer measurement or trigger failover.
+        auto watched = results.find(watch.node);
+        if (watched != results.end() && watched->second > 0) {
+          staleRouteTest = true;
+          watch.result(true, monotonicSeconds());
+        }
         client.recordDelays(results);
         for (int target : {0, 1}) {
           if (results.targets[target].empty()) continue;
@@ -945,6 +953,7 @@ struct Window {
         nextHistory = time(nullptr) + 15;
       }
     } catch (const exception &e) {
+      if (testNode.empty()) client.finishBatch(true);
       if (!cancelled && client.pid && testGeneration == client.generation)
         toast(string("测速请求失败 · ") + e.what(), "WARN");
     }
@@ -1234,6 +1243,7 @@ struct Window {
       auto test =
           style(button(metrics, delayText(d).c_str(), [this, n] { measure(n); }),
                 "mono");
+      gtk_widget_set_tooltip_text(test, delayTip);
       gtk_widget_set_sensitive(test, !testing.valid());
       if (testing.valid() &&
           (testNode.empty() ? g == testGroup : n == testNode))
@@ -1409,7 +1419,7 @@ struct Window {
         if (!ignoreHistory && client.pid && historyGeneration == client.generation &&
             sample.path == client.currentPath() && !sample.path.empty()) {
           auto name = sample.path.back();
-          if (!watch.confirming) client.acceptLatency(name, sample.latency);
+          if (!watch.confirming && !routeTest.valid()) client.acceptLatency(name, sample.latency);
           for (auto &[groupName, choice] : sample.choices) {
             auto &g = client.groups.at(groupName);
             if (find(g.names.begin(), g.names.end(), choice) != g.names.end())
@@ -1806,6 +1816,7 @@ struct Window {
         button(r, "测速",
                [this] { measure(currentNode); }),
         "mono");
+    gtk_widget_set_tooltip_text(ping, delayTip);
     portBtn = style(button(r, "",
                            [this] {
                              auto p =

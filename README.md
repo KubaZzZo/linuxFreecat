@@ -4,7 +4,7 @@
 
 [![下载最新版](https://img.shields.io/github/v/release/KubaZzZo/linuxFreecat?style=for-the-badge&label=%E4%B8%8B%E8%BD%BD%E6%9C%80%E6%96%B0%E7%89%88&color=087F70)](https://github.com/KubaZzZo/linuxFreecat/releases/latest)
 
-**FreeCat Linux v2.5.0**　安装包预置 Mihomo v1.19.35。Geo 数据沿用原来的 MetaCubeX 来源，首次连接按需联网下载并校验，已有本地文件继续使用。内核和规则库可在设置中更新。安装包与源码包由 `make package` 生成到 `dist/2.5.0/`。上方链接指向 GitHub 已发布版本。
+**FreeCat Linux v2.5.1**　安装包预置 Mihomo v1.19.35。Geo 数据沿用原来的 MetaCubeX 来源，首次连接按需联网下载并校验，已有本地文件继续使用。内核和规则库可在设置中更新。安装包与源码包由 `make package` 生成到 `dist/2.5.1/`。上方链接指向 GitHub 已发布版本。
 
 **Ubuntu 24.04 及以上 · amd64**　[安装与校验](#安装) · [快速上手](#快速上手) · [历史版本](https://github.com/KubaZzZo/linuxFreecat/releases) · [反馈问题](https://github.com/KubaZzZo/linuxFreecat/issues)
 
@@ -38,10 +38,10 @@
 
 当前预编译包面向 **Ubuntu 24.04 及以上的 amd64 桌面**。请先用 `dpkg --print-architecture` 确认架构。其他发行版或 ARM64 设备可参考[源码构建](#源码构建)。
 
-将 `freecat_2.5.0_amd64.deb` 和同名的 `.sha256` 校验文件放在同一目录，在该目录中校验并安装或升级。安装包包含客户端、Mihomo 内核和对应的许可说明。
+将 `freecat_2.5.1_amd64.deb` 和同名的 `.sha256` 校验文件放在同一目录，在该目录中校验并安装或升级。安装包包含客户端、Mihomo 内核和对应的许可说明。
 
 ```sh
-sha256sum -c freecat_2.5.0_amd64.deb.sha256 && sudo apt install ./freecat_2.5.0_amd64.deb
+sha256sum -c freecat_2.5.1_amd64.deb.sha256 && sudo apt install ./freecat_2.5.1_amd64.deb
 ```
 
 安装后从应用菜单打开 **自由猫 FreeCat**，或在终端以普通用户运行 `freecat`。首次使用需联网获取网关和账号订阅。若缺少当前配置需要的 Geo 数据，客户端会临时启动随包安装的 Mihomo，依次尝试最多 5 个可独立连接的订阅节点，自动入口模式下还会尝试匹配的备用文件和内置入口（每种最多 2 个），从 GitHub 下载并校验。临时代理仅监听本机，不开启 TUN 或修改系统代理。没有可用节点时会尝试直接下载。仅提供远程节点列表的订阅仍需能访问 GitHub 或提前准备离线文件。恢复网络后重新连接即可重试。
@@ -135,7 +135,9 @@ JSON 摘要统计顶层 `proxies` 的协议分布、启用 UDP 和跳过证书�
 
 节点页默认按延迟从低到高排列，未测节点在后，两个目标均失败时显示「不可用」。流量、重置、到期、网址和提示条目不参与列表展示和自动优选，保留原始 YAML 以兼容策略组引用。在节点页点击节点右侧的分数查看成功次数、平均延迟、波动和每次测速的时间与结果。选择「评分优先」按历史质量排列，最近一次测速失败的节点排在后面。列表排序不会切换节点。
 
-- 整组测速最多同时测试 3 个节点。每个节点依次测试两个地址，每个地址超时 6 秒，相邻节点交替测试顺序。综合延迟取成功结果中的较低值。日志按地址汇总成功数、超时（504）和其他测速失败（503）。点击「取消测速」丢弃本批结果。单点测速仍在首个地址成功后结束。
+- 延迟是 Mihomo 经所选线路访问 HTTPS 204 测速地址的耗时，受目标站点、网络路径和「统一延迟」设置影响。单点、整组和后台检测优先显示主地址的结果，主地址失败时才采用备用地址。单点测速在主地址成功后结束。
+- 同一地址首次成功后，在剩余时间充足时复测，两次成功取平均并四舍五入。两次相差超过 10 毫秒且超过较低值的 20% 时再测一次，三次成功取中位数。超时和不可用的样本不参与计算。每个地址的采样共用超时预算，手动测速为 6 秒，后台检测为 4.5 秒。自动选线时每轮对每个候选采样一次，以便及时完成选择。
+- 整组测速最多同时测试 3 个节点，每个节点依次测试两个地址。日志按地址汇总成功数、超时（504）和其他测速失败（503）。点击「取消测速」丢弃本批结果。
 - 「设置 → 协议与网关 → 下载测速」通过混合端口从 speed.cloudflare.com 下载 1 MiB，显示含建连时间的平均速度。请求遵循当前分流规则，可能走直连。
 - Linux 版按最近 7 天内最多 20 次测速计算 0–100 分。单点、整组、自动选线和后台检测都能产生记录。一次操作对每个节点记一个综合结果，另保留各测速目标的实测值。旧版记录仅计入综合评分。重复读取内核缓存或提前取消的请求不计入。
 - 成功率占 50 分。延迟项为 `35 / (1 + L / 200)`，L 是最近一次成功延迟与成功样本平均延迟的均值。波动项为 `15 / (1 + J / 80)`，J 是相邻成功延迟之差的绝对值均值，只有一次成功时按 0 计算。单位均为毫秒，总分四舍五入。全失败为 0 分。样本较少时评分仅供参考。
@@ -239,7 +241,7 @@ sudo apt install build-essential pkg-config libgtk-3-dev libayatana-appindicator
 make freecat tests
 ./build/tests
 ./build/freecat
-# 可选，生成 Debian 安装包和源码包，输出到 dist/2.5.0/
+# 可选，生成 Debian 安装包和源码包，输出到 dist/2.5.1/
 sudo apt install git curl python3
 make package
 bash tests/package.sh
@@ -253,7 +255,7 @@ Debian 包构建需要获取 Mihomo、源码、工具链和 Go 模块，无需�
 
 打包脚本会从提交 `af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0` 导出源码，恢复官方构建时嵌入的 CA 证书集合，收集 Go 模块源码和含源码的 MetaCubeX Go 1.26.12 工具链。构建需要可执行的 Linux 临时目录，建议预留 6 GiB，可用 `TMPDIR` 指定。脚本会解开新生成的源码包，在空缓存中重建内核。只有重建产物与包内内核逐字节一致，才会继续生成 deb。
 
-发布时请将 `Mihomo-v1.19.35-linux-amd64-source.tar.gz` 和同名 `.sha256` 文件与 amd64 安装包、FreeCat 源码及其校验文件一并上传到 [v2.5.0 Release](https://github.com/KubaZzZo/linuxFreecat/releases/tag/v2.5.0)。获取这两个文件后，可在 Linux amd64 下离线复核。
+发布时请将 `Mihomo-v1.19.35-linux-amd64-source.tar.gz` 和同名 `.sha256` 文件与 amd64 安装包、FreeCat 源码及其校验文件一并上传到 [v2.5.1 Release](https://github.com/KubaZzZo/linuxFreecat/releases/tag/v2.5.1)。获取这两个文件后，可在 Linux amd64 下离线复核。
 
 ```sh
 sha256sum -c Mihomo-v1.19.35-linux-amd64-source.tar.gz.sha256
