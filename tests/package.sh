@@ -2,10 +2,12 @@
 # Inspect a freshly built local package and its corresponding-source assets.
 set -euo pipefail
 export LC_ALL=C
-cd "${1:-dist/2.5.0}"
+version=2.5.1
+cd "${1:-dist/$version}"
 arch=$(dpkg --print-architecture)
-deb=freecat_2.5.0_$arch.deb
-native=FreeCat-native-source-2.5.0.tar.gz
+deb=freecat_${version}_$arch.deb
+native=FreeCat-native-source-$version.tar.gz
+test "$(dpkg-deb -f "$deb" Version)" = "$version"
 name=Mihomo-v1.19.35-linux-$arch-source
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
@@ -24,7 +26,7 @@ docs=$work/usr/share/doc/freecat/mihomo
 for file in README COPYING NOTICES buildinfo binary.sha256; do
   cmp "$work/$name/$file" "$docs/$file"
 done
-grep -Fq "https://github.com/KubaZzZo/linuxFreecat/releases/download/v2.5.0/$name.tar.gz" "$docs/README"
+grep -Fq "https://github.com/KubaZzZo/linuxFreecat/releases/download/v$version/$name.tar.gz" "$docs/README"
 grep -Fq 'Version 3, 29 June 2007' "$docs/COPYING"
 grep -Fq 'Copyright (c) 2016 xtaci' "$docs/NOTICES"
 grep -Fq 'Iglou.eu' "$docs/NOTICES"

@@ -370,12 +370,38 @@ external-controller: 0.0.0.0:4444
   }
   auto delays = Client::probeDelay("A/B", {}, [&](string path) {
     assert(path.find("A%2FB") != string::npos);
-    if (++attempts == 1)
+    if (++attempts == 1) {
+      assert(path.find("gstatic") != string::npos);
       throw HttpError(504);
-    assert(path.find("gstatic") != string::npos);
+    }
+    assert(path.find("cloudflare") != string::npos);
     return parse(R"({"delay":89})");
   });
-  assert(attempts == 2 && delays.at("A/B") == 89);
+  assert(attempts == 3 && delays.at("A/B") == 89);
+  assert(delays.targets[0].at("A/B") == 0 && delays.targets[1].at("A/B") == 89);
+  auto measure = [](vector<int> samples) {
+    size_t index = 0;
+    auto results = Client::probeDelay("node", {}, [&](string path) {
+      assert(path.find("gstatic") != string::npos);
+      int ms = samples.at(index++);
+      if (!ms) throw HttpError(504);
+      return parse(R"({"delay":)" + to_string(ms) + "}");
+    });
+    assert(index == samples.size() && results.targets[1].empty());
+    assert(results.at("node") == results.targets[0].at("node"));
+    return results.at("node");
+  };
+  assert(measure({100, 105}) == 103);
+  assert(measure({850, 92, 95}) == 95);
+  assert(measure({4, 170, 180}) == 170);
+  assert(measure({145, 410, 0}) == 278);
+  assert(measure({185, 0}) == 185);
+  assert(Client::latestLatency(parse(R"({"history":[{}]})").get()).delay == -1);
+  assert(Client::latestLatency(parse(R"({"history":[{"delay":4294967301}]})").get()).delay == -1);
+  auto zero = Client::probeDelay("node", {}, [](string path) {
+    return parse(path.find("gstatic") != string::npos ? R"({"delay":0})" : R"({"delay":64})");
+  });
+  assert(zero.at("node") == 64 && zero.targets[0].at("node") == 0);
   attempts = 0;
   auto timeout = Client::probeDelay(
       "node", {}, [&](string) -> Json { ++attempts; throw HttpError(504); });
@@ -387,21 +413,32 @@ external-controller: 0.0.0.0:4444
     assert(concurrent <= 3);
     this_thread::sleep_for(2ms);
     --active;
-    assert(path.find("/proxies/") == 0 && path.find("timeout=6000&expected=204") != string::npos);
+    assert(path.find("/proxies/") == 0 && path.find("&expected=204") != string::npos);
+    int budget = stoi(path.substr(path.find("timeout=") + 8));
+    assert(budget > 0 && budget <= 6000);
     bool primary = path.find("gstatic") != string::npos;
     if (path.find("/a/") != string::npos && primary) throw HttpError(504);
     if (path.find("/b/") != string::npos && !primary) throw HttpError(503);
     if (path.find("/d/") != string::npos) throw HttpError(504);
+    if (path.find("/c/") != string::npos && primary) return parse(R"({"delay":215})");
     return parse(primary ? R"({"delay":45})" : R"({"delay":80})");
   });
-  assert(requests == 8 && recovered.at("a") == 80 && recovered.at("b") == 45);
-  assert(recovered.at("c") == 45 && recovered.at("d") == 0);
+  assert(requests == 12 && recovered.at("a") == 80 && recovered.at("b") == 45);
+  assert(recovered.at("c") == 215 && recovered.targets[1].at("c") == 80 && recovered.at("d") == 0);
   assert(recovered.targets[1].at("b") == -2 && recovered.targets[0].at("a") == 0);
   assert(recovered.report(0, {}).second.find("Google · 成功 2 / 4") != string::npos);
   assert(recovered.report(1, {}).second.find("(503) 1") != string::npos);
   atomic<gint64> cancelled = 0;
   assert(Client::probeDelay("", {"a"}, [](string) -> Json { throw Error("cancelled"); },
                             {}, &cancelled).empty());
+  atomic<gint64> deadline = G_MAXINT64;
+  attempts = 0;
+  Client::probeDelay("", {"a"}, [&](string) {
+    ++attempts;
+    deadline = 0;
+    return parse(R"({"delay":90})");
+  }, {}, &deadline);
+  assert(attempts == 1);
   try {
     Client::probeDelay("node", {},
                        [](string) -> Json { throw HttpError(401); });
