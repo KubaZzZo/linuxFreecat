@@ -2,7 +2,7 @@
 # Inspect a freshly built local package and its corresponding-source assets.
 set -euo pipefail
 export LC_ALL=C
-version=2.5.1
+version=2.5.2
 cd "${1:-dist/$version}"
 arch=$(dpkg --print-architecture)
 deb=freecat_${version}_$arch.deb

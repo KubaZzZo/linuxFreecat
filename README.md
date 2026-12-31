@@ -4,7 +4,7 @@
 
 [![下载最新版](https://img.shields.io/github/v/release/KubaZzZo/linuxFreecat?style=for-the-badge&label=%E4%B8%8B%E8%BD%BD%E6%9C%80%E6%96%B0%E7%89%88&color=087F70)](https://github.com/KubaZzZo/linuxFreecat/releases/latest)
 
-**FreeCat Linux v2.5.1**　安装包预置 Mihomo v1.19.35。Geo 数据沿用原来的 MetaCubeX 来源，首次连接按需联网下载并校验，已有本地文件继续使用。内核和规则库可在设置中更新。安装包与源码包由 `make package` 生成到 `dist/2.5.1/`。上方链接指向 GitHub 已发布版本。
+**FreeCat Linux v2.5.2**　安装包预置 Mihomo v1.19.35。Geo 数据沿用原来的 MetaCubeX 来源，首次连接按需联网下载并校验，已有本地文件继续使用。内核和规则库可在设置中更新。安装包与源码包由 `make package` 生成到 `dist/2.5.2/`。上方链接指向 GitHub 已发布版本。
 
 **Ubuntu 24.04 及以上 · amd64**　[安装与校验](#安装) · [快速上手](#快速上手) · [历史版本](https://github.com/KubaZzZo/linuxFreecat/releases) · [反馈问题](https://github.com/KubaZzZo/linuxFreecat/issues)
 
@@ -38,10 +38,10 @@
 
 当前预编译包面向 **Ubuntu 24.04 及以上的 amd64 桌面**。请先用 `dpkg --print-architecture` 确认架构。其他发行版或 ARM64 设备可参考[源码构建](#源码构建)。
 
-将 `freecat_2.5.1_amd64.deb` 和同名的 `.sha256` 校验文件放在同一目录，在该目录中校验并安装或升级。安装包包含客户端、Mihomo 内核和对应的许可说明。
+将 `freecat_2.5.2_amd64.deb` 和同名的 `.sha256` 校验文件放在同一目录，在该目录中校验并安装或升级。安装包包含客户端、Mihomo 内核和对应的许可说明。
 
 ```sh
-sha256sum -c freecat_2.5.1_amd64.deb.sha256 && sudo apt install ./freecat_2.5.1_amd64.deb
+sha256sum -c freecat_2.5.2_amd64.deb.sha256 && sudo apt install ./freecat_2.5.2_amd64.deb
 ```
 
 安装后从应用菜单打开 **自由猫 FreeCat**，或在终端以普通用户运行 `freecat`。首次使用需联网获取网关和账号订阅。若缺少当前配置需要的 Geo 数据，客户端会临时启动随包安装的 Mihomo，依次尝试最多 5 个可独立连接的订阅节点，自动入口模式下还会尝试匹配的备用文件和内置入口（每种最多 2 个），从 GitHub 下载并校验。临时代理仅监听本机，不开启 TUN 或修改系统代理。没有可用节点时会尝试直接下载。仅提供远程节点列表的订阅仍需能访问 GitHub 或提前准备离线文件。恢复网络后重新连接即可重试。
@@ -244,7 +244,7 @@ sudo apt install build-essential pkg-config libgtk-3-dev libayatana-appindicator
 make freecat tests
 ./build/tests
 ./build/freecat
-# 可选，生成 Debian 安装包和源码包，输出到 dist/2.5.1/
+# 可选，生成 Debian 安装包和源码包，输出到 dist/2.5.2/
 sudo apt install git curl python3
 make package
 bash tests/package.sh
@@ -258,7 +258,7 @@ Debian 包构建需要获取 Mihomo、源码、工具链和 Go 模块，无需�
 
 打包脚本会从提交 `af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0` 导出源码，恢复官方构建时嵌入的 CA 证书集合，收集 Go 模块源码和含源码的 MetaCubeX Go 1.26.12 工具链。构建需要可执行的 Linux 临时目录，建议预留 6 GiB，可用 `TMPDIR` 指定。脚本会解开新生成的源码包，在空缓存中重建内核。只有重建产物与包内内核逐字节一致，才会继续生成 deb。
 
-发布时请将 `Mihomo-v1.19.35-linux-amd64-source.tar.gz` 和同名 `.sha256` 文件与 amd64 安装包、FreeCat 源码及其校验文件一并上传到 [v2.5.1 Release](https://github.com/KubaZzZo/linuxFreecat/releases/tag/v2.5.1)。获取这两个文件后，可在 Linux amd64 下离线复核。
+发布时请将 `Mihomo-v1.19.35-linux-amd64-source.tar.gz` 和同名 `.sha256` 文件与 amd64 安装包、FreeCat 源码及其校验文件一并上传到 [v2.5.2 Release](https://github.com/KubaZzZo/linuxFreecat/releases/tag/v2.5.2)。获取这两个文件后，可在 Linux amd64 下离线复核。
 
 ```sh
 sha256sum -c Mihomo-v1.19.35-linux-amd64-source.tar.gz.sha256
