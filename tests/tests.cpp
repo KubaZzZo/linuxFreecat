@@ -125,7 +125,9 @@ external-controller: 0.0.0.0:4444
 )";
   auto geoFor = [](const string &body) {
     Catalog catalog;
-    runtimeYaml("proxies: [{name: Local, type: direct}]\n" + body, Options{}, "test", {}, &catalog);
+    Options legacy;
+    legacy.net.values["dns-protection"] = "false";
+    runtimeYaml("proxies: [{name: Local, type: direct}]\n" + body, legacy, "test", {}, &catalog);
     return catalog.geo;
   };
   assert(geoFor("rules: ['GEOIP,LAN,DIRECT','MATCH,DIRECT']").empty());
@@ -176,9 +178,9 @@ external-controller: 0.0.0.0:4444
     RouteWatch health;
     health.track("A", 3, 100);
     assert(health.next == 160 && !health.confirming);
-    assert(!health.result(false, 160) && health.confirming && health.next == 170);
-    health.track("A", 3, 164);
-    assert(health.next == 170);
+    assert(!health.result(false, 160) && health.confirming && health.next == 163);
+    health.track("A", 3, 161);
+    assert(health.next == 163);
     assert(!health.result(true, 170) && !health.confirming && health.next == 230);
     assert(!health.result(false, 230));
     assert(health.result(false, 240) && !health.confirming && health.next == 300);
@@ -482,13 +484,48 @@ external-controller: 0.0.0.0:4444
   auto tunYaml = runtimeYaml(sample, tunOptions, "abc");
   assert(tunYaml.find("inet6-address: ['fdfe:dcba:9876::1/126']") != string::npos);
   assert(tunYaml.find("dns-hijack: ['any:53', 'tcp://any:53']") != string::npos);
-  assert(tunYaml.find("nameserver: ['system']") != string::npos);
-  assert(yaml.find("dns-hijack") == string::npos && yaml.find("nameserver:") == string::npos);
-  auto noDns = runtimeYaml("dns: {enable: false}\n" + sample, tunOptions, "abc");
-  assert(noDns.find("dns-hijack") == string::npos && noDns.find("nameserver:") == string::npos);
-  auto customDns = runtimeYaml("dns: {nameserver: [192.0.2.53, 192.0.2.54]}\n" + sample, tunOptions, "abc");
-  assert(customDns.find("192.0.2.53, 192.0.2.54") != string::npos &&
-         customDns.find("'system'") == string::npos);
+  assert(tunYaml.find("strict-route: true") != string::npos);
+  auto ipv4Only = tunOptions;
+  ipv4Only.net.values["ipv6"] = "false";
+  auto v4Yaml = runtimeYaml("ipv6: true\ndns: {ipv6: true, fallback-filter: {geosite: [gfw]}}\n" + sample, ipv4Only, "abc");
+  assert(v4Yaml.find("ipv6: true") == string::npos && v4Yaml.find("inet6-address") == string::npos);
+  assert(v4Yaml.find("fallback-filter:") == string::npos);
+  assert(v4Yaml.find("  ipv6: false") != string::npos && v4Yaml.find("\nipv6: false") != string::npos);
+  assert(yaml.find("dns-hijack") == string::npos && yaml.find("https://1.1.1.1/dns-query") != string::npos);
+  const string unsafeDns = R"(dns:
+  enable: false
+  enhanced-mode: fake-ip
+  nameserver: [system]
+  fallback: [192.0.2.53]
+  respect-rules: false
+  default-nameserver: [192.0.2.53]
+  direct-nameserver: [system]
+  proxy-server-nameserver: [192.0.2.53]
+  nameserver-policy: {'geosite:cn': system}
+  proxy-server-nameserver-policy: {'+.invalid': system}
+)";
+  Catalog protectedCatalog;
+  auto guarded = runtimeYaml(unsafeDns + sample, tunOptions, "abc", {}, &protectedCatalog);
+  assert(protectedCatalog.geo.empty());
+  for (auto key : {"192.0.2.53", "system", "nameserver-policy", "fallback:", "direct-nameserver"})
+    assert(guarded.find(key) == string::npos);
+  for (auto key : {"dns-hijack:", "respect-rules: true", "enhanced-mode: fake-ip",
+                   "proxy-server-nameserver: ['https://223.5.5.5/dns-query'"})
+    assert(guarded.find(key) != string::npos);
+  auto repeated = runtimeYaml(guarded, tunOptions, "abc");
+  assert(repeated.find("system") == string::npos && repeated.find("dns-hijack:") != string::npos);
+  for (auto plain : {"system", "192.0.2.53", "https://dns.example/query,::1"}) {
+    auto bad = o;
+    bad.net.values["nameserver"] = plain;
+    try { runtimeYaml(sample, bad, "abc"); assert(false); } catch (const Error &) {}
+  }
+  auto legacy = o;
+  legacy.net.values["dns-protection"] = "false";
+  assert(runtimeYaml(sample, legacy, "abc").find("nameserver:") == string::npos);
+  legacy.tun = true;
+  auto noDns = runtimeYaml(unsafeDns + sample, legacy, "abc");
+  assert(noDns.find("dns-hijack") == string::npos && noDns.find("192.0.2.53") != string::npos);
+  legacy.tun = false;
   for (string address : {"127.0.0.1:9090", "[::1]:18791", "localhost:65536", "127.0.0.1:bad"}) {
     try {
       runtimeYaml("dns: {listen: '" + address + "'}\n" + sample, o, "abc");
@@ -541,6 +578,7 @@ proxies:
       assert(false);
     } catch (const Error &) {}
   }
+  kept = runtimeYaml(profile, legacy, "abc");
   for (auto item : {"listen: 127.0.0.1:1053", "respect-rules: true",
                     "https://resolver.invalid/dns-query",
                     "sni: test.invalid", "skip-cert-verify: true", "udp: false"})
@@ -1133,7 +1171,7 @@ dns: {enable: true}
     Network advanced;
     advanced.values = {{"ipv6","false"},{"stack","system"},{"tcp-concurrent","true"},
       {"sniffer","true"},{"unified-delay","true"},{"dns-mode","fake-ip"},
-      {"nameserver","1.1.1.1, 8.8.8.8"},{"find-process-mode","off"},
+      {"nameserver","https://dns.google/dns-query"},{"find-process-mode","off"},
       {"route-address","0.0.0.0/0"},{"url0","https://test.example/check"},
       {"bypass","*.example.org,192.0.2.0/24"},{"interface-name","lo"}};
     auto withEndpoint = sample;

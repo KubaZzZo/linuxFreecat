@@ -463,7 +463,7 @@ struct Window {
         recovering = true;
         work("节点连续两次检测失败，重新选线", [this] { client.autoPick(true, true); });
       } else if (delay <= 0)
-        log("节点检测失败，10 秒后更换测速地址复查", "WARN");
+        log("节点检测失败，" + to_string(RouteWatch::confirmSeconds) + " 秒后更换测速地址复查", "WARN");
       return;
     }
     if (node.empty() || testNodes.count(node) || now < watch.next) return;
@@ -836,7 +836,7 @@ struct Window {
     if (!o.tun) permissions();
     if (!o.tun && !capable) {
       switchPage(2);
-      toast("请先检查 TUN 权限，授权后点击重新检测", "WARN");
+      toast(gtk_label_get_text(GTK_LABEL(capDetail)), "WARN");
       return;
     }
     o.tun = !o.tun;
@@ -851,7 +851,7 @@ struct Window {
       path = client.data / "mihomo";
     auto problem = client.tunProblem(path);
     capable = problem.empty();
-    caption(cap, !capable                           ? "需要授权 ›"
+    caption(cap, !capable                           ? "检查权限 ›"
                  : client.pid && client.options.tun ? "运行中"
                  : client.preferTun                 ? "下次连接启用"
                                                     : "已授权");
@@ -1079,6 +1079,7 @@ struct Window {
     if (page != 1)
       return;
     string g = selected(group), query = fold(entry(search));
+    gtk_widget_set_tooltip_text(group, g.empty() ? nullptr : g.c_str());
     auto it = client.groups.find(g);
     bool hasGroup = it != client.groups.end();
     gtk_widget_set_visible(routeStrip, hasGroup);
@@ -1416,6 +1417,8 @@ struct Window {
     if (msg.empty())
       return;
     gtk_label_set_text(GTK_LABEL(bannerText), msg.c_str());
+    auto scroll = gtk_widget_get_ancestor(bannerText, GTK_TYPE_SCROLLED_WINDOW);
+    gtk_adjustment_set_value(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scroll)), 0);
     gtk_widget_show(banner);
   }
   struct RouteSample {
@@ -1754,7 +1757,7 @@ struct Window {
       return pair<W, W>{b, t};
     };
     auto a = cell("系统代理");
-    style(label(a.second, "应用桌面代理设置"), "small");
+    style(label(a.second, "仅系统代理时 DNS 可能直连"), "small");
     system = sw(a.first, [this] {
       if (!drawing && !job.valid())
         work(client.desktop.active ? "关闭系统代理" : "开启系统代理", [this] {
@@ -1885,7 +1888,7 @@ struct Window {
     fitCombo(group);
     search = add(r, gtk_search_entry_new(), true);
     gtk_entry_set_placeholder_text(GTK_ENTRY(search), "搜索节点");
-    gtk_entry_set_width_chars(GTK_ENTRY(search), 6);
+    gtk_entry_set_width_chars(GTK_ENTRY(search), 10);
     sortBy = add(r, gtk_combo_box_text_new());
     choices(sortBy, {"默认顺序", "延迟优先", "评分优先"}, "延迟优先");
     batch = button(r, "整组测速", [this] {
@@ -2135,6 +2138,11 @@ struct Window {
     serviceScroll = add(c, gtk_scrolled_window_new(nullptr, nullptr));
     gtk_widget_set_size_request(serviceScroll, -1, 146);
     serviceView = gtk_text_view_new();
+    style(serviceScroll, "text-frame");
+    gtk_text_view_set_left_margin(GTK_TEXT_VIEW(serviceView), 10);
+    gtk_text_view_set_right_margin(GTK_TEXT_VIEW(serviceView), 10);
+    gtk_text_view_set_top_margin(GTK_TEXT_VIEW(serviceView), 8);
+    gtk_text_view_set_bottom_margin(GTK_TEXT_VIEW(serviceView), 8);
     gtk_container_add(GTK_CONTAINER(serviceScroll), serviceView);
     gtk_text_view_set_editable(GTK_TEXT_VIEW(serviceView), false);
     gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(serviceView), GTK_WRAP_WORD_CHAR);
@@ -2359,9 +2367,9 @@ struct Window {
     gtk_widget_set_tooltip_text(closeOldToggle, "可能中断下载和通话。仅清理切换前经过原节点的连接。");
     c = section("协议与网关");
     auto edit = [&](string k, string hint, string v) {
-      auto w = input(row(c, k, hint), "");
-      gtk_entry_set_width_chars(GTK_ENTRY(w), 16);
-      gtk_widget_set_hexpand(w, true);
+      auto fields = row(c, k, hint);
+      gtk_box_set_homogeneous(GTK_BOX(fields), true);
+      auto w = input(fields, "", true);
       gtk_entry_set_text(GTK_ENTRY(w), v.c_str());
       return w;
     };
@@ -2399,7 +2407,7 @@ struct Window {
         diagnosticResult = Traffic::downloadTest(client.options.port);
       });
     });
-    r = row(c, "自动选线", "优先使用订阅入口，近期可用的线路会重新验证");
+    r = row(c, "自动选线", "优先用订阅入口，复测近期可用线路");
     retryRoute = button(r, "重新优选", [this] {
       if (job.valid()) return;
       if (testing.valid()) {
@@ -2695,7 +2703,8 @@ struct Window {
     auto p = pageBox(3, false), r = style(box(p, true, 6), "support-actions");
     level = add(r, gtk_combo_box_text_new());
     choices(level, {"全部", "INFO", "WARN", "ERROR", "内核"}, "全部");
-    filter = input(r, "搜索客户端和内核日志", true);
+    filter = input(r, "搜索日志", true);
+    gtk_widget_set_tooltip_text(filter, "搜索客户端和内核日志");
     pause = add(r, gtk_check_button_new_with_label("暂停滚动"));
     button(r, "复制", [this] {
       copyText(logText());
@@ -2710,7 +2719,7 @@ struct Window {
       caption(status, ok ? "日志已清空" : "日志文件未完全清除，请检查目录权限");
       clearAt = time(nullptr) + 4;
     });
-    logScroll = add(p, gtk_scrolled_window_new(nullptr, nullptr), true);
+    logScroll = style(add(p, gtk_scrolled_window_new(nullptr, nullptr), true), "text-frame");
     logView = style(gtk_text_view_new(), "mono");
     gtk_container_add(GTK_CONTAINER(logScroll), logView);
     gtk_text_view_set_editable(GTK_TEXT_VIEW(logView), false);
@@ -2719,7 +2728,9 @@ struct Window {
     gtk_text_view_set_right_margin(GTK_TEXT_VIEW(logView), 14);
     gtk_text_view_set_top_margin(GTK_TEXT_VIEW(logView), 12);
     gtk_text_view_set_pixels_below_lines(GTK_TEXT_VIEW(logView), 6);
-    style(label(p, "显示最近 500 条 · 复制筛选结果 · 导出或清空全部本地日志（最多 2 MiB）"), "small");
+    constexpr auto archiveMiB = 2 * LogArchive::limit / (1 << 20);
+    style(label(p, "最近 500 条 · 复制筛选结果 · 导出或清空全部日志（最多 " +
+                   to_string(archiveMiB) + " MiB）"), "small");
     listen(level, "changed", [this] { showLogs(); });
     listen(filter, "changed", [this] { showLogs(); });
     listen(pause, "toggled", [this] { showLogs(); });
@@ -2730,7 +2741,7 @@ struct Window {
     else
       gtk_window_maximize(GTK_WINDOW(win));
   }
-  Window() {
+  explicit Window(bool connectBoth = false) {
     gtk_style_context_add_provider_for_screen(
         gdk_screen_get_default(), GTK_STYLE_PROVIDER(css),
         GTK_STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
@@ -2789,7 +2800,8 @@ struct Window {
     auto root = add(mainBox, box(nullptr, false, 0), true);
     banner = style(box(root, true), "banner");
     auto scroll = add(banner, gtk_scrolled_window_new(nullptr, nullptr), true);
-    gtk_widget_set_size_request(scroll, -1, 58);
+    gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(scroll), 96);
+    gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(scroll), true);
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),
                                    GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
     bannerText = gtk_label_new("");
@@ -2899,13 +2911,14 @@ struct Window {
     scheduleTick();
     // monitor() already preloads the gateway list. signIn() probes on demand.
     if (!client.jwt.empty())
-      work("恢复登录并启动内核", [this] {
+      work("恢复登录并启动内核", [this, connectBoth] {
         client.due = time(nullptr) + 5;
         client.startSession();
-        if (client.autoConnect) {
+        if (connectBoth || client.autoConnect) {
           if (!client.lastRefresh)
             client.refresh();
-          client.connectPreferred();
+          if (connectBoth) client.connectProxy(true, true);
+          else client.connectPreferred();
         }
       });
   }
@@ -2951,7 +2964,7 @@ int main(int argc, char **argv) {
         },
         nullptr);
   try {
-    Window w;
+    Window w(argc == 2 && string(argv[1]) == "--connect-tun-and-proxy");
     gtk_main();
     w.client.stop();
   } catch (exception &e) {

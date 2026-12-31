@@ -189,6 +189,8 @@ int main(int argc, char **argv) {
     input({"mousemove", "--window", xid,
            to_string(x + 8), to_string(y + 8), "click", "1"});
     verifyCopy();
+    // Keep the pointer away from tooltips while capturing the window on Xvfb.
+    input({"mousemove", "1000", "700"});
     for (const char *key : {"Return", "space"}) {
       gtk_clipboard_set_text(clip, "unset", -1);
       gtk_widget_grab_focus(w.portBtn);
@@ -280,9 +282,16 @@ int main(int argc, char **argv) {
       history.set_value({w.client.currentPath(), {}, {0, at}});
       w.observeLatency();
     };
+    // A cancelled probe can still publish history during the grace period.
+    const auto cancelledAt = w.client.measuredAt.at("Local");
+    assert(w.client.blockedLatencyUntil.at("Local") > cancelledAt);
+    observe(cancelledAt + 1);
+    assert(w.client.delays.at("Local") == 87);
+    // Simulate expiry without waiting for the full controller timeout.
+    w.client.blockedLatencyUntil.at("Local") = g_get_real_time() - 1;
     observe(cached);
     assert(w.client.delays.at("Local") == 87);
-    observe(w.client.measuredAt.at("Local") + 1);
+    observe(cancelledAt + 1);
     assert(w.client.delays.at("Local") == 0);
     w.client.recordDelays({{"Local", 87}});
     current = priorNode;
@@ -340,6 +349,8 @@ int main(int argc, char **argv) {
   snapshot("notice-check.png");
   assert(gtk_widget_get_visible(w.banner));
   auto children = gtk_container_get_children(GTK_CONTAINER(w.banner));
+  auto noticeScroll = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(children->data));
+  assert(gtk_adjustment_get_upper(noticeScroll) <= gtk_adjustment_get_page_size(noticeScroll));
   gtk_button_clicked(GTK_BUTTON(g_list_last(children)->data));
   g_list_free(children);
   assert(!gtk_widget_get_visible(w.banner));
@@ -504,15 +515,20 @@ int main(int argc, char **argv) {
         checkBounds(gtk_grid_get_child_at(GTK_GRID(w.grid), w.columns - 1, 0), width);
         checkBounds(w.later, width);
         checkBounds(w.batch, width);
+        checkBounds(w.search, width);
+        assert(!pango_layout_is_ellipsized(gtk_entry_get_layout(GTK_ENTRY(w.search))));
         checkBounds(w.nodeFilters[5], width);
       } else if (page == 4) {
         checkBounds(w.connectionNext, width);
         checkBounds(w.connectionStats[3], width);
       } else if (page == 3) {
+        assert(!pango_layout_is_ellipsized(gtk_entry_get_layout(GTK_ENTRY(w.filter))));
         assert(gtk_text_view_get_wrap_mode(GTK_TEXT_VIEW(w.logView)) == GTK_WRAP_WORD_CHAR);
         checkBounds(w.logView, width);
       } else if (page == 2) {
         checkBounds(w.autoConnect, width);
+        checkBounds(w.cos, width);
+        assert(gtk_widget_get_allocated_width(w.cos) == gtk_widget_get_allocated_width(w.agent));
         gtk_adjustment_set_value(scroll, gtk_adjustment_get_upper(scroll));
         snapshot(("account-" + to_string(width) + ".png").c_str());
         checkBounds(w.logout, width);
@@ -554,16 +570,18 @@ int main(int argc, char **argv) {
       assert(!w.job.valid() && !w.routeTest.valid());
     };
     probe(160, -2);
-    assert(w.watch.confirming && w.watch.next == 170);
-    probe(170, -1);
-    assert(w.watch.confirming && w.watch.next == 180);
+    const int confirmAt = 160 + RouteWatch::confirmSeconds;
+    assert(w.watch.confirming && w.watch.next == confirmAt);
+    probe(confirmAt, -1);
+    const int retryAt = confirmAt + 10;
+    assert(w.watch.confirming && w.watch.next == retryAt);
     assert(w.client.quality.recent("Local", time(nullptr)).empty());
-    probe(180, 112);
+    probe(retryAt, 112);
     auto samples = w.client.quality.recent("Local", time(nullptr));
     assert(samples.size() == 1 && samples.front().ms == 112);
     assert(samples.front().target[0] == -2 && samples.front().target[1] == 112);
-    assert(!w.watch.confirming && w.watch.next == 240);
-    probe(240, 0);
+    assert(!w.watch.confirming && w.watch.next == retryAt + 60);
+    probe(retryAt + 60, 0);
     assert(w.watch.confirming);
     promise<int> older;
     w.routeTest = older.get_future();

@@ -102,6 +102,7 @@ int main(int argc, char **argv) {
     c.options.mode = "global";
     c.options.port = 17890;
     // Keep the original-subscription control independent of the desktop default.
+    if (!strict) c.options.net.values["dns-protection"] = "false";
     if (!bundled) c.setAutomatic(false);
     else if (!c.automatic()) throw Error("automatic routing is not enabled by default");
     if (offline) {

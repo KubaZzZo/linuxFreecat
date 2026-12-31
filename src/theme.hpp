@@ -55,9 +55,12 @@ string themeCSS(bool dark) {
  .tile.selected {background:mix(@surface,@tint,0.42);border-color:@accent;box-shadow:inset 3px 0 @accent;}
  .tile.selected button.flat:disabled {color:@accent;}
  .login {padding:28px;}
- button,entry,spinbutton,combobox button,textview text {
+ button,entry,spinbutton,combobox button {
  background:@surface;color:@ink;border:1px solid @line;border-radius:7px;
  box-shadow:none;text-shadow:none;min-height:30px;padding:2px 11px;transition:background-color 160ms ease-out;}
+ .text-frame {background:@surface;border:1px solid @line;border-radius:7px;padding:3px;}
+ textview,textview text {background:@surface;color:@ink;}
+ entry placeholder {color:@muted;}
  button:hover {background:@rail;border-color:@muted;}
  entry:focus,button:focus {border-color:@accent;}
  button:disabled {color:@muted;}
@@ -86,7 +89,9 @@ string themeCSS(bool dark) {
  button.warn {background:alpha(@warn,0.10);}
  button.bad {background:alpha(@bad,0.10);}
  switch {background:@line;border:0;border-radius:20px;color:transparent;min-width:40px;min-height:22px;}
- switch:checked,checkbutton check:checked {background:#0c7967;}
+ checkbutton check {background:@surface;border:1px solid @muted;box-shadow:none;}
+ switch:checked {background:#0c7967;}
+ checkbutton check:checked {background:#0c7967;color:white;}
  switch slider {background:white;border:1px solid @line;box-shadow:none;min-height:20px;min-width:20px;}
  checkbutton {color:@ink;}
  progressbar trough,progressbar progress {background:@rail;border:none;border-radius:5px;min-height:7px;}
@@ -95,6 +100,7 @@ string themeCSS(bool dark) {
  .pill {border-radius:16px;min-height:24px;font-size:12px;}
  .divider {background:@line;min-height:1px;}
  .banner {background:@tint;padding:6px 12px;border-radius:8px;margin:8px 24px 0;}
+ .banner scrolledwindow,.banner viewport {background:@tint;}
  tooltip,tooltip label {color:white;background:#242a31;}
  )";
 }

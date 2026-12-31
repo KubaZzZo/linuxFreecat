@@ -14,8 +14,9 @@ struct Network {
       {"sniffer", "流量嗅探", "", toggle},
       {"find-process-mode", "进程匹配", "", {"strict", "always", "off"}},
       {"stack", "TUN 协议栈", "默认 mixed", {"mixed", "system", "gvisor"}},
+      {"dns-protection", "DNS 防泄漏", "默认使用加密 DNS，接管系统查询需开启 TUN", toggle},
       {"dns-mode", "DNS 模式", "指定后启用 DNS", {"fake-ip", "redir-host"}},
-      {"nameserver", "DNS 服务器", "IP、system 或 HTTPS，英文逗号分隔", {}},
+      {"nameserver", "DNS 服务器", "保护开启时仅允许 HTTPS，多个地址用英文逗号分隔", {}},
       {"route-address", "TUN 路由", "CIDR 列表，如 0.0.0.0/0,::/0", {}},
       {"interface-name", "出站网卡", "如 eth0", {}},
       {"bypass", "追加代理绕过", "如 *.example.org,192.0.2.0/24", {}},
@@ -45,6 +46,9 @@ struct Network {
     }
     return result;
   }
+  bool protectDns() const {
+    return get("dns-protection") != "false";
+  }
   void validate() const {
     for (auto &f : schema()) {
       auto s = get(f.key);
@@ -59,6 +63,8 @@ struct Network {
         if (!trusted(s) || s.find('?') != string::npos) fail();
       } else for (auto &item : list(f.key)) {
         if (f.key == "nameserver") {
+          if (protectDns() && (item == "system" || g_hostname_is_ip_address(item.c_str())))
+            throw Error("DNS 防泄漏需要 HTTPS 地址，请清空 DNS 服务器以使用默认加密上游");
           if (item != "system" && !g_hostname_is_ip_address(item.c_str()) &&
               !(trusted(item) && item.find('?') == string::npos)) fail();
         } else if (f.key == "route-address" || item.find('/') != string::npos) {

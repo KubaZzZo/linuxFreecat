@@ -43,6 +43,7 @@ struct ResumeDetector {
 
 // All deadlines are monotonic seconds. Only the GTK thread owns these timers.
 struct RouteWatch {
+  static constexpr int confirmSeconds = 3;
   string node;
   unsigned long generation = 0;
   long long next = 0;
@@ -58,7 +59,7 @@ struct RouteWatch {
   bool result(bool healthy, long long now) {
     bool failover = !healthy && confirming;
     confirming = !healthy && !failover;
-    next = now + (confirming ? 10 : 60);
+    next = now + (confirming ? confirmSeconds : 60);
     return failover;
   }
 };

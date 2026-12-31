@@ -320,6 +320,19 @@ string ProfileYaml::render(const Options &o, const string &secret, const string 
   each(top["rules"], required);
   for (auto key : {"sniffer", "dns", "rule-providers"})
     if (top[key]) fields(top[key]);
+  // Only compute Geo dependencies for DNS fields retained in the runtime.
+  if (o.net.protectDns() && top["dns"]) {
+    auto &entries = top["dns"]->data.mapping.pairs;
+    const set<string> upstreamKeys = {
+      "enable", "default-nameserver", "nameserver", "nameserver-policy",
+      "proxy-server-nameserver", "proxy-server-nameserver-policy",
+      "direct-nameserver", "direct-nameserver-follow-policy", "respect-rules",
+      "fallback", "fallback-filter", "fallback-lazy-query", "<<"
+    };
+    entries.top = remove_if(entries.start, entries.top, [&](const auto &pair) {
+      return upstreamKeys.count(text(node(pair.key)));
+    });
+  }
   if (expected) catalog.geo = geoFiles(top);
   bool interceptDns = o.tun;
   if (top["dns"]) {
@@ -436,7 +449,21 @@ string ProfileYaml::render(const Options &o, const string &secret, const string 
   }
   if (!o.net.get("route-address").empty())
     sequence(tun, "route-address", o.net.list("route-address"));
-  if (!o.net.get("dns-mode").empty() || !o.net.get("nameserver").empty()) {
+  if (o.net.protectDns()) {
+    int dns = value(1, "dns");
+    if (!dns) dns = object("dns");
+    prop(dns, "enable", "true");
+    prop(dns, "respect-rules", "true");
+    if (auto mode = o.net.get("dns-mode"); !mode.empty()) replace(dns, "enhanced-mode", mode);
+    // Resolving the proxy itself must work before the proxy is available.
+    const vector<string> bootstrap{"https://223.5.5.5/dns-query", "https://223.6.6.6/dns-query"};
+    sequence(dns, "default-nameserver", bootstrap);
+    sequence(dns, "proxy-server-nameserver", bootstrap);
+    auto upstream = o.net.list("nameserver");
+    if (upstream.empty()) upstream = {"https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"};
+    sequence(dns, "nameserver", upstream);
+    if (o.tun) prop(tun, "strict-route", "true");
+  } else if (!o.net.get("dns-mode").empty() || !o.net.get("nameserver").empty()) {
     int dns = value(1, "dns");
     if (!dns) dns = object("dns");
     replace(dns, "enable", "true");

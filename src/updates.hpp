@@ -198,6 +198,8 @@ string updateComponents(fs::path dir, bool kernel, Fetch get) {
     throw Error("已取消");
   lock_guard<mutex> guard(componentFiles);
   commitFiles(dir, stage, files);
+  if (kernel && !files.empty())
+    return message + " 已更新，下次启动生效。新文件需重新授权 cap_net_admin 才能使用 TUN";
   return message +
          (files.empty() ? " 已是最新" : " 已更新，下次启动内核时生效");
 }

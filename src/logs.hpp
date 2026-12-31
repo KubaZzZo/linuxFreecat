@@ -86,7 +86,7 @@ class LogArchive {
   }
 
 public:
-  static constexpr off_t limit = 1 << 20;
+  static constexpr off_t limit = 4 << 20;
   atomic<bool> writeFailed = false;
   explicit LogArchive(const fs::path &data)
       : current(data / "freecat.log"), older(data / "freecat.log.1") {}

@@ -245,6 +245,16 @@ struct Client {
         auto s = val(network, f.key.c_str());
         if (!s.empty()) options.net.values[f.key] = s;
       }
+      // Older clients accepted plaintext overrides. Never let one prevent
+      // startup or silently disable protection after upgrading.
+      if (!options.net.values.count("dns-protection")) {
+        for (auto &server : options.net.list("nameserver")) {
+          if (server == "system" || g_hostname_is_ip_address(server.c_str())) {
+            options.net.values.erase("nameserver");
+            break;
+          }
+        }
+      }
       options.net.validate();
     }
     auto id = val(j, "local_provider");
@@ -630,6 +640,16 @@ struct Client {
     quality.bind(endpoints);
     restoreSelections();
   }
+  static string tunFileProblem(const string &path) {
+    if (access(path.c_str(), X_OK)) return "未找到可执行的 Mihomo 内核";
+    try {
+      if (command({"getcap", fs::canonical(path).string()}).find("cap_net_admin") != string::npos)
+        return {};
+    } catch (const exception &) {
+      return "无法检查 TUN 权限，请检查 libcap2-bin 和内核路径";
+    }
+    return "TUN 需要 cap_net_admin，请参考安装说明";
+  }
   string tunProblem(const string &path) const {
     if (access("/dev/net/tun", R_OK | W_OK))
       return "无法读写 /dev/net/tun，请检查设备和权限";
@@ -641,18 +661,13 @@ struct Client {
         if (line.rfind("CapEff:", 0) != 0) continue;
         if (strtoull(line.c_str() + 7, nullptr, 16) & (1ULL << CAP_NET_ADMIN))
           return {};
-        return "运行中的内核缺少 cap_net_admin，授权后请断开并重新连接";
+        auto problem = tunFileProblem(path);
+        if (problem.empty()) return "内核文件已授权，请断开并重新连接以启用 TUN";
+        return problem + "，授权后请断开并重新连接";
       }
       return "无法读取内核进程权限，请检查内核状态";
     }
-    if (access(path.c_str(), X_OK)) return "未找到可执行的 Mihomo 内核";
-    try {
-      if (command({"getcap", fs::canonical(path).string()}).find("cap_net_admin") != string::npos)
-        return {};
-    } catch (const exception &) {
-      return "无法检查 TUN 权限，请检查 libcap2-bin 和内核路径";
-    }
-    return "TUN 需要 cap_net_admin，请参考安装说明";
+    return tunFileProblem(path);
   }
   struct NoRoute : Error { using Error::Error; };
   void tryFallback(Options next, const string &source) {
