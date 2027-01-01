@@ -219,7 +219,7 @@ sudo apt install build-essential pkg-config libgtk-3-dev libayatana-appindicator
 make freecat tests
 ./build/tests
 ./build/freecat
-# 可选，生成 Debian 安装包和源码包，输出到 dist/2.7.0/
+# 可选，生成 Debian 安装包和源码包，输出到 dist/2.8.0/
 sudo apt install git curl python3
 make package
 bash tests/package.sh

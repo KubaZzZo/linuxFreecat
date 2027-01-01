@@ -22,32 +22,48 @@ vector<string> bootstrapNodes(const string &yaml, map<string, string> *hosts = n
   return names;
 }
 
-string bootstrapYaml(const string &yaml, const string &name, int port, const string &auth) {
+string bootstrapYaml(const string &yaml, const string &name, int port, const string &auth,
+                     const string &firstHop = {}) {
   ProfileYaml doc(yaml);
-  auto &pairs = doc.root->data.mapping.pairs;
-  for (auto p = pairs.start; p != pairs.top; ++p) {
-    if (doc.text(doc.node(p->key)) != "proxies") continue;
-    auto &items = doc.node(p->value)->data.sequence.items;
-    for (auto i = items.start; i != items.top; ++i) {
-      auto entry = doc.node(*i);
-      if (doc.text(doc.fields(entry)["name"]) != name) continue;
-      *items.start = *i;
-      items.top = items.start + 1;
-      *pairs.start = *p;
-      pairs.top = pairs.start + 1;
-      doc.root->data.mapping.style = YAML_BLOCK_MAPPING_STYLE;
-      // Replace the reference, not its scalar (which may be an alias).
-      auto fields = entry->data.mapping.pairs;
-      for (auto k = fields.start; k != fields.top; ++k)
-        if (doc.text(doc.node(k->key)) == "name")
-          k->value = yaml_document_add_scalar(&doc.document, (yaml_char_t *)YAML_STR_TAG,
-              (yaml_char_t *)"GeoNode", -1, YAML_SINGLE_QUOTED_SCALAR_STYLE);
-      doc.document.start_implicit = 1;
-      return "port: " + to_string(port) + "\nbind-address: 127.0.0.1\nallow-lan: false\n"
-             "authentication: ['" + auth + "']\nmode: rule\nrules: ['MATCH,GeoNode']\n" + doc.dump();
-    }
+  auto proxies = doc.fields(doc.root)["proxies"];
+  if (!proxies || proxies->type != YAML_SEQUENCE_NODE) throw Error("缺少可检测的节点");
+  auto &items = proxies->data.sequence.items;
+  int target = 0, via = 0;
+  for (auto i = items.start; i != items.top; ++i) {
+    auto f = doc.fields(doc.node(*i));
+    auto key = doc.text(f["name"]);
+    if (key == name) {
+      if (bool(f["dialer-proxy"]) != !firstHop.empty()) throw Error("节点的前置代理已变化，请重新检测");
+      target = *i;
+    } else if (!firstHop.empty() && key == firstHop && !f["dialer-proxy"] &&
+               !doc.text(f["server"]).empty() && !subscriptionNotice(key)) via = *i;
   }
-  throw Error("找不到临时节点");
+  if (!target) throw Error("找不到临时节点");
+  if (!firstHop.empty() && !via) throw Error("无法复现前置线路，请选择订阅中的单个可用节点");
+  items.top = items.start;
+  if (via) *items.top++ = via;
+  *items.top++ = target;
+  auto &pairs = doc.root->data.mapping.pairs;
+  for (auto p = pairs.start; p != pairs.top; ++p)
+    if (doc.text(doc.node(p->key)) == "proxies") { *pairs.start = *p; break; }
+  pairs.top = pairs.start + 1;
+  doc.root->data.mapping.style = YAML_BLOCK_MAPPING_STYLE;
+  // Replace references, not scalar values: other fields may share an alias.
+  auto rename = [&](int id, const char *key, const char *value) {
+    auto fields = doc.node(id)->data.mapping.pairs;
+    for (auto k = fields.start; k != fields.top; ++k)
+      if (doc.text(doc.node(k->key)) == key)
+        k->value = yaml_document_add_scalar(&doc.document, (yaml_char_t *)YAML_STR_TAG,
+            (yaml_char_t *)value, -1, YAML_SINGLE_QUOTED_SCALAR_STYLE);
+  };
+  rename(target, "name", "GeoNode");
+  if (via) {
+    rename(via, "name", "ProbeHop");
+    rename(target, "dialer-proxy", "ProbeHop");
+  }
+  doc.document.start_implicit = 1;
+  return "port: " + to_string(port) + "\nbind-address: 127.0.0.1\nallow-lan: false\n"
+         "authentication: ['" + auth + "']\nmode: rule\nrules: ['MATCH,GeoNode']\n" + doc.dump();
 }
 
 struct GeoHelper {
@@ -62,7 +78,7 @@ struct GeoHelper {
     if (!dir.empty()) fs::remove_all(dir, ec);
   }
   int start(const fs::path &data, const string &binary, const string &yaml,
-            const string &name, const string &auth) {
+            const string &name, const string &auth, const string &firstHop = {}) {
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -86,7 +102,7 @@ struct GeoHelper {
       fs::permissions(exe, fs::perms::owner_all);
     }
     // Feed -f - from anonymous memory. A crash cannot leave YAML on disk.
-    auto config = bootstrapYaml(yaml, name, port, auth);
+    auto config = bootstrapYaml(yaml, name, port, auth, firstHop);
     int input = memfd_create("geo", MFD_CLOEXEC);
     if (input < 0 || write(input, config.data(), config.size()) != (ssize_t)config.size() ||
         lseek(input, 0, SEEK_SET) < 0) {

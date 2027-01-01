@@ -20,11 +20,30 @@ struct Overrides {
   struct Rule {
     string type = "DOMAIN-SUFFIX", value, target;
     bool dnsViaTarget = false;
+    bool managed = false;
     string text() const { return type + "," + value + "," + target; }
     string dnsKey() const { return (type == "DOMAIN-SUFFIX" ? "+." : "") + value; }
   };
   vector<Proxy> proxies;
   vector<Rule> rules;
+  struct Sync {
+    string target;
+    bool enabled = false;
+    time_t checked = 0;
+    set<string> excluded;
+    bool due(time_t now) const {
+      return enabled && !target.empty() && (!checked || checked > now || now - checked >= 86400);
+    }
+  } sync{};
+  void addManual(Rule rule) {
+    auto first = find_if(rules.begin(), rules.end(), [](const Rule &r) { return r.managed; });
+    rules.insert(first, move(rule));
+  }
+  void detach(size_t index) {
+    auto &rule = rules.at(index);
+    if (rule.managed) sync.excluded.insert(rule.dnsKey());
+    rule.managed = false;
+  }
   bool empty() const { return proxies.empty() && rules.empty(); }
 
   static bool validHost(const string &s) {
@@ -100,6 +119,17 @@ struct Overrides {
     for (auto &r : rules) {
       auto item = add(entries, {{"type", r.type}, {"value", r.value}, {"target", r.target}});
       if (r.dnsViaTarget) json_object_object_add(item, "dns-via-target", json_object_new_boolean(true));
+      if (r.managed) json_object_object_add(item, "openai-managed", json_object_new_boolean(true));
+    }
+    if (!sync.target.empty()) {
+      auto info = json_object_new_object();
+      json_object_object_add(result.get(), "openai-sync", info);
+      json_object_object_add(info, "target", json_object_new_string(sync.target.c_str()));
+      json_object_object_add(info, "enabled", json_object_new_boolean(sync.enabled));
+      json_object_object_add(info, "checked", json_object_new_int64(sync.checked));
+      auto excluded = json_object_new_array();
+      for (const auto &key : sync.excluded) json_object_array_add(excluded, json_object_new_string(key.c_str()));
+      json_object_object_add(info, "excluded", excluded);
     }
     return result;
   }
@@ -122,8 +152,18 @@ struct Overrides {
     each("rules", [&](J r) {
       auto dns = field(r, "dns-via-target");
       result.rules.push_back({val(r, "type"), val(r, "value"), val(r, "target"),
-                              json_object_is_type(dns, json_type_boolean) && json_object_get_boolean(dns)});
+                              json_object_is_type(dns, json_type_boolean) && json_object_get_boolean(dns),
+                              num(r, "openai-managed") == 1});
     });
+    if (auto info = field(root, "openai-sync")) {
+      result.sync.target = val(info, "target");
+      result.sync.enabled = num(info, "enabled") == 1;
+      result.sync.checked = num(info, "checked");
+      auto excluded = field(info, "excluded");
+      if (json_object_is_type(excluded, json_type_array))
+        for (size_t i = 0; i < json_object_array_length(excluded); ++i)
+          result.sync.excluded.insert(str(json_object_array_get_idx(excluded, i)));
+    }
     return result;
   }
 };

@@ -24,10 +24,10 @@
 
 ## 安装
 
-适用于 **Ubuntu 24.04 及以上版本的 amd64 桌面**。下载 [v2.7.0 安装包](https://github.com/KubaZzZo/linuxFreecat/releases/download/v2.7.0/freecat_2.7.0_amd64.deb) 和 [SHA-256 校验文件](https://github.com/KubaZzZo/linuxFreecat/releases/download/v2.7.0/freecat_2.7.0_amd64.deb.sha256)，在这两个文件所在的目录运行以下命令。
+适用于 **Ubuntu 24.04 及以上版本的 amd64 桌面**。下载 [v2.8.0 安装包](https://github.com/KubaZzZo/linuxFreecat/releases/download/v2.8.0/freecat_2.8.0_amd64.deb) 和 [SHA-256 校验文件](https://github.com/KubaZzZo/linuxFreecat/releases/download/v2.8.0/freecat_2.8.0_amd64.deb.sha256)，在这两个文件所在的目录运行以下命令。
 
 ```sh
-sha256sum -c freecat_2.7.0_amd64.deb.sha256 && sudo apt install ./freecat_2.7.0_amd64.deb
+sha256sum -c freecat_2.8.0_amd64.deb.sha256 && sudo apt install ./freecat_2.8.0_amd64.deb
 ```
 
 从应用菜单打开 **自由猫 FreeCat**，使用已有账号登录并同步有效订阅。首次登录前可在「设置 → 协议与网关」关闭默认启用的自动选线，以仅使用订阅原始入口。

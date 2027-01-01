@@ -1,4 +1,5 @@
 #include "client.hpp"
+#include "exit-probe.hpp"
 #include "theme.hpp"
 #include "presentation.hpp"
 #include "traffic.hpp"
@@ -580,6 +581,14 @@ struct Window {
   int nodeFilter = 0;
   W settingsStack, tunCheck, port, lan, cos, hosts, agent, capDetail, autoUpdate, tunPreference;
   W overrideSummary, overrideButton;
+  W openaiNode, openaiButton, openaiSwitch, openaiStatus;
+  string openaiResult;
+  bool openaiFailed = false;
+  long long nextOpenAI = 0;
+  W probeNode, probeButton, probeHint, probeScope, probeState, probeWeb, probeDns;
+  unsigned long probeGeneration = 0;
+  string probeSelection;
+  exitProbe::Result probeResult;
   W themeButtons[3];
   const string themeNames[3] = {"跟随系统", "浅色", "深色"};
   W logView, filter, level, pause, logScroll;
@@ -1311,6 +1320,154 @@ struct Window {
     }
     gtk_widget_show_all(grid);
   }
+  void refreshOpenAI() {
+    Overrides saved;
+    string note;
+    try { saved = client.savedOverrides(); }
+    catch (const Error &e) { note = e.what(); }
+    auto &sync = saved.sync;
+    vector<string> names;
+    for (const auto &p : saved.proxies) names.push_back(p.name);
+    choices(openaiNode, names, sync.target.empty() ? selected(openaiNode) : sync.target);
+    switchState(openaiSwitch, sync.enabled);
+    gtk_widget_set_sensitive(openaiSwitch, sync.enabled || !names.empty());
+    gtk_widget_set_sensitive(openaiNode, !names.empty() && !sync.enabled);
+    if (note.empty()) {
+      if (names.empty()) note = "请先添加自定义 SOCKS5 节点";
+      else if (!client.pid) note = "启动内核后可更新";
+      else if (!client.relayGroup.empty()) note = "临时转发期间暂停更新";
+      else if (!client.overrideWarning.empty() || !client.options.overrides) note = "请先修复自定义覆写";
+    }
+    gtk_widget_set_sensitive(openaiButton, note.empty());
+    if (note.empty()) {
+      note = to_string(openaiRules::countManaged(saved)) + " 条同步规则 · " +
+          (sync.checked ? "上次成功检查 " + dateText(sync.checked, "%m-%d %H:%M") : "尚未检查");
+      if (!openaiResult.empty()) note += "\n" + openaiResult;
+      if (!client.options.net.protectDns()) note += "\n开启 DNS 防泄漏后，加密 DNS 也会走目标节点。";
+      if (client.options.mode != "rule") note += "\n切换到规则模式后域名分流才会生效。";
+    }
+    caption(openaiStatus, note);
+    tone(openaiStatus, openaiFailed ? "warn" : "");
+  }
+  void runOpenAI(const string &target) {
+    if (target.empty() || job.valid() || quitting) return;
+    work("更新 OpenAI 域名规则", [this, target] {
+      try {
+        openaiResult = client.updateOpenAI(target);
+        openaiFailed = false;
+      } catch (const exception &e) {
+        openaiFailed = true;
+        openaiResult = string("更新失败 · ") + e.what();
+        if (client.savedOverrides().sync.enabled) openaiResult += " · 1 小时后重试";
+      }
+    });
+  }
+  void checkOpenAI(long long now) {
+    if (now < nextOpenAI || job.valid() || startupDownload.valid() || reconnect.pending() ||
+        !client.pid || !client.options.overrides || !client.overrideWarning.empty() ||
+        !client.relayGroup.empty() || gtk_main_level() > 1) return;
+    nextOpenAI = now + 60;
+    auto sync = client.savedOverrides().sync;
+    if (sync.due(time(nullptr))) runOpenAI(sync.target);
+  }
+  void buildOpenAI(W parent) {
+    openaiSwitch = optionSwitch(row(parent, "每 24 小时自动更新", "关闭后保留已同步的规则"), false, [this](bool on) {
+      if (drawing || job.valid()) return;
+      try {
+        client.enableOpenAI(on, selected(openaiNode));
+        nextOpenAI = 0;
+        openaiFailed = false;
+        openaiResult.clear();
+      } catch (const exception &e) { toast(e.what(), "ERROR"); }
+      refreshOpenAI();
+    });
+    auto controls = box(parent, true, 8);
+    openaiNode = add(controls, gtk_combo_box_text_new(), true);
+    atk_object_set_name(gtk_widget_get_accessible(openaiNode), "OpenAI 目标节点");
+    fitCombo(openaiNode);
+    openaiButton = button(controls, "立即更新", [this] { runOpenAI(selected(openaiNode)); });
+    OverrideEditor::message(parent, "从 MetaCubeX 社区清单同步已识别的专用域名，保留手动规则。切换节点前请关闭自动更新。");
+    openaiStatus = OverrideEditor::message(parent, "");
+  }
+  void resetProbe() {
+    caption(probeState, "");
+    caption(probeWeb, "");
+    caption(probeDns, "");
+    for (W w : {probeState, probeWeb, probeDns}) gtk_widget_hide(w);
+  }
+  void refreshProbe(bool rebuild = true) {
+    auto active = client.options.overrides;
+    vector<string> names;
+    if (client.pid && active && client.overrideWarning.empty())
+      for (const auto &p : active->proxies) names.push_back(p.name);
+    if (rebuild) choices(probeNode, names, selected(probeNode));
+    auto name = selected(probeNode);
+    if (name != probeSelection || client.generation != probeGeneration || name.empty()) resetProbe();
+    probeGeneration = client.generation;
+    probeSelection = name;
+    gtk_widget_set_sensitive(probeNode, !names.empty());
+    gtk_widget_set_sensitive(probeButton, !name.empty());
+    string hint = !client.pid ? "请先启动内核" : !client.overrideWarning.empty() ? "自定义覆写未生效，请先修复配置" :
+      name.empty() ? "请先添加并应用自定义 SOCKS5 节点" :
+      "通过所选节点访问 Cloudflare 网页和加密 DNS，比较两次请求的来源 IP。";
+    caption(probeHint, hint);
+    string scope;
+    if (active && !name.empty()) {
+      if (client.options.mode != "rule") scope = "当前不是规则模式，域名分流未启用";
+      else {
+        for (const auto &rule : active->rules) {
+          if (rule.target != name) continue;
+          if (!scope.empty()) scope += "、";
+          scope += (rule.type == "DOMAIN-SUFFIX" ? "后缀 " : rule.type == "DOMAIN" ? "完整域名 " : "关键词 ") + rule.value;
+          if (rule.dnsViaTarget && client.options.net.protectDns()) scope += "（含 DNS）";
+        }
+        scope = scope.empty() ? "没有指向该节点的自定义规则" : "已配置规则 · " + scope;
+      }
+    }
+    caption(probeScope, scope);
+    gtk_widget_set_visible(probeScope, !scope.empty());
+  }
+  void showProbe(const exitProbe::Result &result) {
+    caption(probeWeb, "网页出口    " + (result.web.empty() ? result.webError : result.web));
+    caption(probeDns, "DNS 出口    " + (result.dns.empty() ? result.dnsError : result.dns));
+    caption(probeState, result.summary() + " · " + dateText(time(nullptr), "%H:%M:%S"));
+    tone(probeState, result.same() ? "good" : "warn");
+    for (W w : {probeState, probeWeb, probeDns}) gtk_widget_show(w);
+  }
+  void runProbe() {
+    if (job.valid() || quitting || !client.pid || !client.options.overrides) return;
+    const auto &nodes = client.options.overrides->proxies;
+    auto name = selected(probeNode);
+    auto node = find_if(nodes.begin(), nodes.end(), [&](const auto &p) { return p.name == name; });
+    if (node == nodes.end()) return;
+    resetProbe();
+    caption(probeState, "正在检测网页与加密 DNS 出口…");
+    tone(probeState, "accent");
+    gtk_widget_show(probeState);
+    work("检测住宅 IP 与 DNS 出口", [this, name] {
+      auto proxies = client.api("/proxies");
+      for (const auto &p : client.options.overrides->proxies) if (p.name == name) {
+        probeResult = exitProbe::measure(client.data, client.binary, readFile(client.run), p,
+                                         field(proxies.get(), "proxies"));
+        return;
+      }
+      throw Error("所选节点已失效");
+    });
+  }
+  void buildProbe(W parent) {
+    auto controls = box(parent, true, 8);
+    probeNode = add(controls, gtk_combo_box_text_new(), true);
+    atk_object_set_name(gtk_widget_get_accessible(probeNode), "检测节点");
+    fitCombo(probeNode);
+    probeButton = button(controls, "检测出口", [this] { runProbe(); });
+    probeHint = OverrideEditor::message(parent, "");
+    probeScope = OverrideEditor::message(parent, "");
+    probeState = label(parent, "");
+    probeWeb = label(parent, "");
+    probeDns = label(parent, "");
+    for (W w : {probeWeb, probeDns}) gtk_label_set_selectable(GTK_LABEL(w), true);
+    listen(probeNode, "changed", [this] { if (!drawing && !job.valid()) refreshProbe(false); });
+  }
   void render() {
     drawing = true;
     string summary = client.overrideWarning;
@@ -1322,6 +1479,8 @@ struct Window {
       } catch (const Error &e) { summary = e.what(); }
     }
     caption(overrideSummary, summary);
+    refreshOpenAI();
+    refreshProbe();
     tone(overrideSummary, client.overrideWarning.empty() ? "" : "warn");
     gtk_widget_hide(placeholders);
     gtk_widget_hide(pager);
@@ -1569,6 +1728,10 @@ struct Window {
         return;
       try {
         job.get();
+        if (operation == "检测住宅 IP 与 DNS 出口") {
+          showProbe(probeResult);
+          probeResult = {};
+        }
         if (operation.find("提供者") != string::npos) {
           vector<string> labels;
           for (auto &item : available) labels.push_back(item.title);
@@ -1598,7 +1761,13 @@ struct Window {
           gtk_widget_show(diagnosis);
           diagnosticResult.clear();
         }
-        if (operation == "退出账号") {
+        if (operation == "更新 OpenAI 域名规则") {
+          nextOpenAI = monotonicSeconds() + (openaiFailed ? 3600 : 60);
+          toast("OpenAI 域名规则 · " + openaiResult.substr(0, openaiResult.find('\n')), openaiFailed ? "WARN" : "INFO");
+        } else if (operation == "退出账号") {
+          openaiResult.clear();
+          openaiFailed = false;
+          nextOpenAI = 0;
           caption(status, "退出账号完成");
           clearAt = time(nullptr) + 4;
         } else if (!client.selectionWarning.empty()) {
@@ -1611,6 +1780,10 @@ struct Window {
           toast(operation + "完成");
       } catch (exception &e) {
         string m = e.what();
+        if (operation == "检测住宅 IP 与 DNS 出口") {
+          caption(probeState, "检测失败 · " + m);
+          tone(probeState, "bad");
+        }
         if (diagnosingOverview) caption(overviewDiagnosis, "诊断未完成，请重试");
         auto transport = dynamic_cast<const TransportError *>(&e);
         if (operation == "下载测速") {
@@ -1726,6 +1899,7 @@ struct Window {
         }
       }
       checkSubscription(time(nullptr));
+      checkOpenAI(now);
       if (job.valid()) return;
       if (client.pid && !meter.valid() && time(nullptr) >= next) {
         next = time(nullptr) + 2;
@@ -2443,6 +2617,8 @@ struct Window {
           work("保存自定义覆写", [this, draft = move(editor.draft)] { client.configureOverrides(draft); });
       } catch (const exception &e) { toast(e.what(), "ERROR"); }
     });
+    buildOpenAI(section(network, "OpenAI 域名规则"));
+    buildProbe(section(network, "住宅 IP 与 DNS 出口检测"));
     c = section(protocol, "网关与订阅");
     auto edit = [&](string k, string hint, string v) {
       auto fields = row(c, k, hint);

@@ -1,5 +1,6 @@
 #pragma once
 #include "profile.hpp"
+#include "openai-rules.hpp"
 #include "services.hpp"
 #include "session.hpp"
 #include "updates.hpp"
@@ -41,9 +42,12 @@ struct Client {
     if (fs::exists(raw)) runtimeYaml(readFile(raw), base, secret, {}, &result);
     return result;
   }
-  void configureOverrides(const Overrides &draft) {
-    auto catalog = subscriptionCatalog();
-    draft.validate(catalog.nodes, catalog.groups);
+  enum class OverrideChange { Editor, Sync, Metadata };
+  void configureOverrides(const Overrides &draft, OverrideChange change = OverrideChange::Editor) {
+    if (change != OverrideChange::Metadata) {
+      auto catalog = subscriptionCatalog();
+      draft.validate(catalog.nodes, catalog.groups);
+    }
     auto old = own(json_object_get(field(settings.get(), "overrides")));
     auto replace = [&](J value) {
       if (value) json_object_object_add(settings.get(), "overrides", json_object_get(value));
@@ -52,7 +56,12 @@ struct Client {
     auto value = draft.empty() ? Json{} : draft.json();
     replace(value.get());
     try {
-      if (fs::exists(raw)) apply(options);
+      if (change == OverrideChange::Metadata) {
+        persist();
+        return;
+      }
+      if (change == OverrideChange::Sync) applyOnce(options, {}, false, true);
+      else if (fs::exists(raw)) apply(options);
       else {
         persist();
         overrideWarning.clear();
@@ -64,6 +73,34 @@ struct Client {
     // Once committed, the recovery copy may still contain a removed password.
     error_code ec;
     fs::remove(run.string() + ".previous", ec);
+  }
+  void enableOpenAI(bool enabled, const string &target) {
+    auto draft = savedOverrides();
+    if (enabled) {
+      if (none_of(draft.proxies.begin(), draft.proxies.end(), [&](const auto &p) { return p.name == target; }) ||
+          target.find_first_of("#&=%") != string::npos) throw Error("请选择支持 DNS 出口的自定义节点");
+      if (draft.sync.target != target && openaiRules::countManaged(draft))
+        throw Error("切换节点请先点击立即更新");
+      draft.sync.target = target;
+      draft.sync.checked = 0;
+    }
+    draft.sync.enabled = enabled;
+    configureOverrides(draft, OverrideChange::Metadata);
+  }
+  string applyOpenAI(const string &body, const string &target, time_t now) {
+    auto feed = openaiRules::decode(body);
+    auto draft = savedOverrides();
+    bool changed = openaiRules::merge(draft, feed, target, now);
+    configureOverrides(draft, changed ? OverrideChange::Sync : OverrideChange::Metadata);
+    return string(changed ? "已更新" : "规则无变化") + " · 过滤 " + to_string(feed.skipped.size()) + " 条" +
+           (feed.skipped.empty() ? string() : "\n未纳入同步 · " + feed.filtered());
+  }
+  string updateOpenAI(const string &target) {
+    if (!pid || !relayGroup.empty() || !overrideWarning.empty() || !options.overrides)
+      throw Error("请先启用自定义覆写并关闭临时转发");
+    auto response = request(openaiRules::source, "GET", {}, {}, false, "FreeCat-Linux", options.port);
+    if (response.status != 200 || quitting) throw Error("未获取完整的 OpenAI 域名清单");
+    return applyOpenAI(response.data, target, time(nullptr));
   }
   bool externalSnapshot = false;
   fs::path verifiedPath = data / "verified-route.json";
@@ -746,7 +783,7 @@ struct Client {
       tryFallback(next, source);
     }
   }
-  void applyOnce(Options next, string source, bool requireSelection) {
+  void applyOnce(Options next, string source, bool requireSelection, bool requireOverrides = false) {
     if (!relayGroup.empty() && (next.tun || next.lan || next.port == 7892))
       throw Error("请先关闭临时 Windows 转发");
     bool update = !source.empty();
@@ -791,6 +828,7 @@ struct Client {
         yaml = move(candidate);
         catalog = move(merged);
       } catch (const Error &e) {
+        if (requireOverrides) throw;
         next.overrides.reset();
         warning = string("自定义覆写未生效，已回退到订阅 · ") + e.what();
       }
@@ -857,7 +895,7 @@ struct Client {
     if (verified) rememberRoute(groups.at(routeGroup(next.mode, matched)).current);
     relayGroup.clear();
     preRelayNode.clear();
-    if (desktop.active)
+    if (desktop.active && !requireOverrides)
       desktop.set(next.port, next.net.list("bypass"));
   }
   void configureNetwork(Network net) {

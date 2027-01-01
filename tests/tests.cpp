@@ -1,4 +1,5 @@
 #include "client.hpp"
+#include "exit-probe.hpp"
 #include <cassert>
 #include <utility>
 Overrides exampleOverrides() {
@@ -10,6 +11,55 @@ Overrides exampleOverrides() {
   return result;
 }
 
+const string openaiCore = "+.chatgpt.com\n+.openai.com\n+.oaistatic.com\n+.oaiusercontent.com\n";
+void checkOpenAI() {
+  using namespace openaiRules;
+  auto feed = decode(openaiCore + "# comment\r\n+.OPENAI.COM\r\n+.sora.com\nopenai.qualtrics.com\n"
+    "+.host.livekit.cloud\n+.turn.livekit.cloud\nbrowser-intake-datadoghq.com\n+.evilopenai.com\n"
+    "+.openai.com.example.net\n+.azureedge.net\nproduction-openaicom-storage.azureedge.net\n");
+  assert(feed.keys.size() == 7 && feed.skipped.size() == 6 && feed.filtered().find("host.livekit.cloud") != string::npos);
+  for (string bad : {string(), string("+.openai.com\n"), openaiCore + "MATCH,DIRECT\n",
+      openaiCore + "1.2.3.4\n", openaiCore + "-.openai.com\n", openaiCore + string(65536, 'a')}) {
+    try { decode(bad); assert(false); } catch (const Error &) {}
+  }
+  auto draft = exampleOverrides();
+  draft.rules = {{"DOMAIN-SUFFIX", "OpenAI.COM", "Test"}, {"DOMAIN", "manual.example", "Test"}};
+  assert(!draft.sync.due(100));
+  draft.sync.enabled = true;
+  assert(merge(draft, feed, "示例出口", 100));
+  assert(countManaged(draft) == 6 && draft.rules.size() == 8 && draft.rules[0].target == "Test");
+  for (auto &rule : draft.rules) if (rule.managed) assert(rule.dnsViaTarget && rule.target == "示例出口");
+  draft.validate({"Local"}, {"Test"});
+  assert(!draft.sync.due(86499) && draft.sync.due(86500));
+  assert(!merge(draft, feed, "示例出口", 110));
+  {
+    auto exceptions = draft;
+    exceptions.addManual({"DOMAIN", "api.chatgpt.com", "Test"});
+    exceptions.addManual({"DOMAIN", "chatgpt.com", "Test"});
+    assert(!merge(exceptions, feed, "示例出口", 115));
+    assert(exceptions.rules[2].value == "api.chatgpt.com" && exceptions.rules[3].value == "chatgpt.com");
+    assert(exceptions.rules[4].dnsKey() == "+.chatgpt.com" && exceptions.rules[4].managed);
+    exceptions.proxies.push_back({"新出口", "socks5", "192.0.2.54", 1080, {}, {}, {}});
+    assert(merge(exceptions, feed, "新出口", 120));
+    assert(exceptions.rules[2].target == "Test" && exceptions.rules[4].target == "新出口");
+  }
+  auto key = draft.rules.back().dnsKey();
+  draft.detach(draft.rules.size()-1);
+  draft.rules.pop_back();
+  draft = Overrides::read(parse(str(draft.json().get())).get());
+  assert(draft.sync.enabled && draft.sync.excluded.count(key) && draft.sync.checked == 110);
+  assert(!merge(draft, feed, "示例出口", 120) && countManaged(draft) == 5);
+  assert(merge(draft, decode(openaiCore), "示例出口", 130) && countManaged(draft) == 3);
+  draft.detach(2);
+  draft.rules[2].value = "edited.example";
+  assert(!merge(draft, decode(openaiCore), "示例出口", 140) && countManaged(draft) == 2);
+  for (int i=0; i<6; ++i) draft.rules.push_back({"DOMAIN", to_string(i)+".openai.com", "示例出口", true, true});
+  auto before = str(draft.json().get());
+  for (auto target : {"示例出口", "Missing"}) {
+    try { merge(draft, decode(openaiCore), target, 200); assert(false); } catch (const Error &) {}
+    assert(str(draft.json().get()) == before);
+  }
+}
 void checkOverrides(const string &source) {
   auto draft = exampleOverrides();
   draft.rules.push_back({"DOMAIN", "example.org", "Local"});
@@ -89,6 +139,57 @@ void checkOverrides(const string &source) {
   options.overrides.reset();
   assert(empty == runtimeYaml(source, options, "test"));
 }
+void checkExitProbe() {
+  using namespace exitProbe;
+  assert(trace("x=1\nip=192.0.2.7\r\n") == "192.0.2.7");
+  assert(trace("ip=192.0.2.0/24").empty() && trace("ip=unknown").empty());
+  assert(trace("ip=2001:db8::1") == "2001:db8::1");
+  assert(dnsUrl() == "https://cloudflare-dns.com/dns-query?dns=AAABAAABAAAAAAAABndob2FtaQpjbG91ZGZsYXJlAAAQAAM");
+  auto reply = [](string ip) {
+    string wire("\0\0\x81\x80\0\1\0\1\0\0\0\0", 12);
+    wire += question + string("\xc0\x0c\0\020\0\3\0\0\0\0\0", 11);
+    return wire + char(ip.size()+1) + char(ip.size()) + ip;
+  };
+  auto good = reply("192.0.2.7");
+  assert(dnsAddress(good) == "192.0.2.7");
+  for (size_t i = 0; i < good.size(); ++i) assert(dnsAddress(good.substr(0,i)).empty());
+  assert(dnsAddress(reply("192.0.2.0/24")).empty());
+  good[3] = 3;
+  assert(dnsAddress(good).empty());
+  Result r;
+  assert(!r.same() && !r.complete());
+  r.web = "192.0.2.7";
+  assert(!r.complete());
+  r.dns = "192.0.2.8";
+  assert(r.complete() && !r.same());
+  r.dns = r.web;
+  assert(r.same());
+  auto all = parse(R"({"group":{"all":["auto"],"now":"auto"},"auto":{"all":["node"],"now":"node"},"node":{"type":"Trojan"},"loop":{"all":[],"now":"loop"}})");
+  assert(resolveHop(all.get(), "group") == "node" && resolveHop(all.get(), "").empty());
+  for (auto invalid : {"missing", "loop", "DIRECT"}) {
+    try { resolveHop(all.get(), invalid); assert(false); } catch (const Error &) {}
+  }
+  auto profile = R"(proxies:
+  - {name: node, type: http, server: example.org, port: 8080}
+  - {name: spare, type: http, server: unused.invalid, port: 8080}
+  - {name: exit, type: socks5, server: 192.0.2.7, port: 1080, dialer-proxy: group}
+secret: private-controller
+rules: ['MATCH,DIRECT']
+)";
+  auto config = bootstrapYaml(profile, "exit", 23456, "probe:test", "node");
+  for (auto key : {"unused.invalid", "private-controller", "MATCH,DIRECT"}) assert(config.find(key) == string::npos);
+  ProfileYaml isolated(config);
+  int count = 0;
+  isolated.each(isolated.fields(isolated.root)["proxies"], [&](auto item) {
+    auto f = isolated.fields(item);
+    assert(isolated.text(f["name"]) == (count ? "GeoNode" : "ProbeHop"));
+    if (count++) assert(isolated.text(f["dialer-proxy"]) == "ProbeHop");
+  });
+  assert(count == 2);
+  for (auto hop : {"", "missing"}) {
+    try { bootstrapYaml(profile, "exit", 23456, "probe:test", hop); assert(false); } catch (const Error &) {}
+  }
+}
 void checkDesktopRollback() {
   Desktop desktop;
   map<string, string> values;
@@ -135,6 +236,7 @@ void checkDesktopRollback() {
 }
 int main(int argc, char **argv) {
   checkDesktopRollback();
+  checkExitProbe();
   {
     CoreLog queue;
     size_t lost = 0;
@@ -212,6 +314,7 @@ allow-lan: true
 external-controller: 0.0.0.0:4444
 )";
   checkOverrides(sample);
+  checkOpenAI();
   auto geoFor = [](const string &body) {
     Catalog catalog;
     Options legacy;
@@ -779,6 +882,35 @@ dns: {enable: true}
     fs::create_directories(data);
     if (fs::exists(data / "settings.json") || fs::exists(data / "auth.json"))
       return 2;
+    if (argc == 2 && string(argv[1]) == "--openai") {
+      Client c;
+      c.apply(c.options, sample);
+      c.configureOverrides(exampleOverrides());
+      c.enableOpenAI(true, "示例出口");
+      c.applyOpenAI(openaiCore, "示例出口", 123);
+      auto runtime = readFile(c.run);
+      assert(runtime.find("DOMAIN-SUFFIX,openai.com,示例出口") != string::npos);
+      assert(runtime.find("+.openai.com") != string::npos);
+      auto stamp = fs::last_write_time(c.run);
+      c.applyOpenAI(openaiCore, "示例出口", 234);
+      assert(fs::last_write_time(c.run) == stamp && c.savedOverrides().sync.checked == 234);
+      auto settings = readFile(c.cfg / "settings.json");
+      try { c.applyOpenAI("broken", "示例出口", 345); assert(false); } catch (const Error &) {}
+      assert(readFile(c.cfg / "settings.json") == settings && readFile(c.run) == runtime);
+      c.enableOpenAI(false, {});
+      assert(!c.savedOverrides().sync.enabled && openaiRules::countManaged(c.savedOverrides()) == 4);
+      assert(readFile(c.run) == runtime);
+      c.configureOverrides({});
+      c.apply(c.options, "proxies: [{name: 'space ', type: direct}]\nrules: ['MATCH,DIRECT']\n");
+      auto baseline = readFile(c.run);
+      try {
+        c.configureOverrides({{}, {{"DOMAIN", "example.org", "space "}}}, Client::OverrideChange::Sync);
+        assert(false);
+      } catch (const Error &e) { assert(string(e.what()).find("Mihomo -t") != string::npos); }
+      assert(c.savedOverrides().empty() && readFile(c.run) == baseline && c.overrideWarning.empty());
+      cout << "OpenAI sync checks passed" << endl;
+      return 0;
+    }
     bool backup = argc == 2 && string(argv[1]) == "--geo-backup";
     bool bootstrap = backup || (argc == 2 && string(argv[1]) == "--geo-bootstrap");
     bool onlineGeo = bootstrap || (argc == 2 && string(argv[1]) == "--geo-online");

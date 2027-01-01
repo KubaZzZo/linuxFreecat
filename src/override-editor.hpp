@@ -102,6 +102,7 @@ struct OverrideEditor {
       if (adding) draft.proxies.push_back(next);
       else {
         draft.proxies[index] = next;
+        if (draft.sync.target == p.name) draft.sync.target = next.name;
         for (auto &rule : draft.rules) if (rule.target == p.name) rule.target = next.name;
       }
     })) refresh();
@@ -121,8 +122,14 @@ struct OverrideEditor {
       Overrides::Rule next{selected(type), entry(value), selected(target), checked(dns)};
       if (next.target.empty()) throw Error("请先同步订阅或添加自定义节点");
       Overrides{draft.proxies, {next}}.validate(catalog.nodes, catalog.groups);
-      if (adding) draft.rules.push_back(next);
-      else draft.rules[index] = next;
+      if (adding) draft.addManual(next);
+      else {
+        const auto &old = draft.rules[index];
+        if (old.text() != next.text() || old.dnsViaTarget != next.dnsViaTarget) {
+          draft.detach(index);
+          draft.rules[index] = next;
+        }
+      }
     })) refresh();
   }
   void refresh() {
@@ -141,6 +148,7 @@ struct OverrideEditor {
           caption(error, "请先删除或修改指向此节点的规则");
           return;
         }
+        if (draft.sync.target == name) draft.sync = {};
         draft.proxies.erase(draft.proxies.begin() + i);
         refresh();
       });
@@ -148,13 +156,14 @@ struct OverrideEditor {
     if (draft.rules.empty()) message(rules, "尚未添加优先规则");
     for (size_t i = 0; i < draft.rules.size(); ++i) {
       auto &rule = draft.rules[i];
-      auto r = row(rules, rule.value, rule.type + " → " + rule.target + (rule.dnsViaTarget ? " · 含 DNS" : ""));
+      auto r = row(rules, rule.value, rule.type + " → " + rule.target + (rule.dnsViaTarget ? " · 含 DNS" : "") +
+                   (rule.managed ? " · OpenAI 同步" : ""));
       if (i) button(r, "上移", [this, i] {
         swap(draft.rules[i], draft.rules[i - 1]);
         refresh();
       });
       button(r, "编辑", [this, i] { this->rule(i); });
-      button(r, "删除", [this, i] { draft.rules.erase(draft.rules.begin() + i); refresh(); });
+      button(r, "删除", [this, i] { draft.detach(i); draft.rules.erase(draft.rules.begin() + i); refresh(); });
     }
     gtk_widget_show_all(nodes);
     gtk_widget_show_all(rules);

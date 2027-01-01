@@ -23,7 +23,54 @@ static W openDialog(const string &title) {
   assert(found);
   return found;
 }
+static void checkExitPanel(Window &w) {
+  auto prior = w.client.options;
+  auto pid = w.client.pid;
+  auto warning = w.client.overrideWarning;
+  auto fixture = make_shared<Overrides>();
+  fixture->proxies.push_back({"出口一", "socks5", "192.0.2.1", 1080, {}, {}, {}});
+  fixture->proxies.push_back({"出口二", "socks5", "192.0.2.2", 1080, {}, {}, {}});
+  fixture->rules.push_back({"DOMAIN-SUFFIX", "example.org", "出口一", true});
+  w.client.options = Options{};
+  w.client.options.overrides = fixture;
+  w.client.pid = getpid(); // Only render state. Never start a request in this fixture.
+  w.client.overrideWarning.clear();
+  w.refreshProbe();
+  json_object_object_add(w.client.settings.get(), "overrides", json_object_get(fixture->json().get()));
+  w.refreshOpenAI();
+  assert(gtk_widget_get_sensitive(w.openaiButton) && selected(w.openaiNode) == "出口一");
+  gtk_combo_box_set_active(GTK_COMBO_BOX(w.openaiNode), 1);
+  gtk_switch_set_active(GTK_SWITCH(w.openaiSwitch), true);
+  assert(w.client.savedOverrides().sync.enabled && w.client.savedOverrides().sync.target == "出口二");
+  assert(!gtk_widget_get_sensitive(w.openaiNode));
+  gtk_switch_set_active(GTK_SWITCH(w.openaiSwitch), false);
+  assert(!w.client.savedOverrides().sync.enabled && gtk_widget_get_sensitive(w.openaiNode));
+  json_object_object_del(w.client.settings.get(), "overrides");
+  w.client.persist();
+  w.refreshOpenAI();
+  assert(!gtk_widget_get_sensitive(w.openaiButton));
+  assert(gtk_widget_get_sensitive(w.probeButton));
+  assert(selected(w.probeNode) == "出口一");
+  auto text = [](W label) { return string(gtk_label_get_text(GTK_LABEL(label))); };
+  assert(text(w.probeScope).find("example.org（含 DNS）") != string::npos);
+  w.showProbe({"192.0.2.1", "192.0.2.1", {}, {}});
+  assert(text(w.probeState).find("出口一致") != string::npos);
+  gtk_combo_box_set_active(GTK_COMBO_BOX(w.probeNode), 1);
+  assert(!gtk_widget_get_visible(w.probeWeb) && text(w.probeDns).empty());
+  w.showProbe({"192.0.2.1", "192.0.2.2", {}, {}});
+  assert(text(w.probeState).find("出口不同") != string::npos);
+  w.showProbe({"192.0.2.1", {}, {}, "超时"});
+  assert(text(w.probeState).find("未完成") != string::npos && text(w.probeDns).find("超时") != string::npos);
+  w.client.overrideWarning = "fallback";
+  w.refreshProbe();
+  assert(!gtk_widget_get_sensitive(w.probeButton) && text(w.probeWeb).empty());
+  w.client.pid = pid;
+  w.client.options = prior;
+  w.client.overrideWarning = warning;
+  w.refreshProbe();
+}
 static void checkOverrideEditor(Window &w) {
+  checkExitPanel(w);
   g_idle_add(+[](gpointer) -> gboolean {
     auto editor = openDialog("自定义覆写");
     g_idle_add(+[](gpointer) -> gboolean {
