@@ -2,6 +2,62 @@
 #include "freecat.cpp"
 #include <cassert>
 #undef main
+static W namedWidget(W root, const string &name, bool label = false) {
+  auto text = atk_object_get_name(gtk_widget_get_accessible(root));
+  if (text && name == text && bool(GTK_IS_LABEL(root)) == label) return root;
+  if (!GTK_IS_CONTAINER(root)) return nullptr;
+  auto children = gtk_container_get_children(GTK_CONTAINER(root));
+  W found = nullptr;
+  for (auto it = children; it && !found; it = it->next)
+    found = namedWidget(GTK_WIDGET(it->data), name, label);
+  g_list_free(children);
+  return found;
+}
+static W openDialog(const string &title) {
+  auto windows = gtk_window_list_toplevels();
+  W found = nullptr;
+  for (auto it = windows; it; it = it->next)
+    if (GTK_IS_DIALOG(it->data) && gtk_window_get_title(GTK_WINDOW(it->data)) == title)
+      found = GTK_WIDGET(it->data);
+  g_list_free(windows);
+  assert(found);
+  return found;
+}
+static void checkOverrideEditor(Window &w) {
+  g_idle_add(+[](gpointer) -> gboolean {
+    auto editor = openDialog("自定义覆写");
+    g_idle_add(+[](gpointer) -> gboolean {
+      auto dlg = openDialog("添加节点");
+      auto password = namedWidget(dlg, "密码");
+      assert(password && !gtk_entry_get_visibility(GTK_ENTRY(password)));
+      gtk_entry_set_text(GTK_ENTRY(namedWidget(dlg, "名称")), "AI固定IP");
+      gtk_entry_set_text(GTK_ENTRY(namedWidget(dlg, "服务器")), "192.0.2.1");
+      gtk_entry_set_text(GTK_ENTRY(namedWidget(dlg, "用户名")), "fixture");
+      gtk_entry_set_text(GTK_ENTRY(password), "fixture-password");
+      auto dialer = namedWidget(dlg, "前置代理");
+      assert(gtk_combo_box_get_active(GTK_COMBO_BOX(dialer)) == 0);
+      gtk_combo_box_set_active(GTK_COMBO_BOX(dialer), 1);
+      assert(!selected(dialer).empty());
+      gtk_dialog_response(GTK_DIALOG(dlg), GTK_RESPONSE_OK);
+      return G_SOURCE_REMOVE;
+    }, nullptr);
+    gtk_button_clicked(GTK_BUTTON(namedWidget(editor, "添加节点")));
+    assert(namedWidget(editor, "AI固定IP", true));
+    g_idle_add(+[](gpointer) -> gboolean {
+      auto dlg = openDialog("添加规则");
+      assert(selected(namedWidget(dlg, "目标节点")) == "AI固定IP");
+      gtk_entry_set_text(GTK_ENTRY(namedWidget(dlg, "域名或关键词")), "chatgpt.com");
+      gtk_dialog_response(GTK_DIALOG(dlg), GTK_RESPONSE_OK);
+      return G_SOURCE_REMOVE;
+    }, nullptr);
+    gtk_button_clicked(GTK_BUTTON(namedWidget(editor, "添加规则")));
+    assert(namedWidget(editor, "chatgpt.com", true));
+    gtk_dialog_response(GTK_DIALOG(editor), GTK_RESPONSE_CANCEL);
+    return G_SOURCE_REMOVE;
+  }, nullptr);
+  gtk_button_clicked(GTK_BUTTON(w.overrideButton));
+  assert(!w.job.valid() && w.client.savedOverrides().empty());
+}
 int main(int argc, char **argv) {
   umask(0077);
   curl_global_init(CURL_GLOBAL_DEFAULT);
@@ -18,6 +74,8 @@ int main(int argc, char **argv) {
   Window w;
   assert(!w.job.valid() && gtk_widget_is_sensitive(w.email) &&
          gtk_widget_is_sensitive(w.password));
+  assert(!gtk_widget_is_sensitive(w.connectionCloseAll) &&
+         !gtk_widget_is_sensitive(w.connectionReset) && !gtk_widget_is_sensitive(w.connectionPause));
   g_object_set(gtk_settings_get_default(), "gtk-enable-tooltips", FALSE,
                nullptr);
   auto snapshot = [&](const char *filename) {
@@ -50,6 +108,7 @@ int main(int argc, char **argv) {
   assert(string(gtk_button_get_label(GTK_BUTTON(w.autoRoute))) == "关闭自动选线");
   assert(!gtk_widget_is_sensitive(w.retryRoute));
   w.switchPage(2);
+  gtk_stack_set_visible_child_name(GTK_STACK(w.settingsStack), "protocol");
   while (gtk_events_pending()) gtk_main_iteration();
   auto settingsScroll = gtk_widget_get_ancestor(w.autoRoute, GTK_TYPE_SCROLLED_WINDOW);
   auto scroll = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(settingsScroll));
@@ -154,9 +213,11 @@ int main(int argc, char **argv) {
       input({"key", "Tab"});
       assert(gtk_window_get_focus(window) == target && gtk_widget_has_visible_focus(target));
     };
-    auto initialTheme = gtk_combo_box_get_active(GTK_COMBO_BOX(w.theme));
+    int initialTheme = 0;
+    for (int i : {1, 2})
+      if (val(w.client.settings.get(), "theme") == w.themeNames[i]) initialTheme = i;
     for (int theme : {1, 2}) {
-      gtk_combo_box_set_active(GTK_COMBO_BOX(w.theme), theme);
+      gtk_button_clicked(GTK_BUTTON(w.themeButtons[theme]));
       w.switchPage(1);
       auto suffix = theme == 1 ? "-light.png" : "-dark.png";
       navFocus(w.nav[1]);
@@ -171,14 +232,39 @@ int main(int argc, char **argv) {
       navFocus(w.nav[2]);
       assert(rowPixels(w.nav[1], "") != currentIdle);
     }
-    gtk_combo_box_set_active(GTK_COMBO_BOX(w.theme), initialTheme);
+    gtk_button_clicked(GTK_BUTTON(w.themeButtons[initialTheme]));
+    for (auto [page, field] : vector<pair<int, W>>{{1, w.search}, {4, w.connectionSearch}, {3, w.filter}}) {
+      w.switchPage(page);
+      gtk_entry_set_text(GTK_ENTRY(field), "test");
+      gtk_widget_grab_focus(w.nav[page]);
+      input({"key", "ctrl+f"});
+      assert(gtk_window_get_focus(window) == field);
+      input({"key", "x"});
+      assert(entry(field) == "x");
+      input({"key", "Escape"});
+      assert(entry(field).empty());
+    }
+    auto clip = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
+    gtk_clipboard_set_text(clip, "keep", -1);
+    gtk_entry_set_text(GTK_ENTRY(w.filter), "no-such-log-message");
+    assert(w.displayedLogs == "没有匹配的日志");
+    auto actions = gtk_container_get_children(GTK_CONTAINER(gtk_widget_get_parent(w.filter)));
+    for (auto item = actions; item; item = item->next) {
+      if (GTK_IS_BUTTON(item->data) && gtk_button_get_label(GTK_BUTTON(item->data)) == string("复制"))
+        gtk_button_clicked(GTK_BUTTON(item->data));
+    }
+    g_list_free(actions);
+    assert(string(gtk_label_get_text(GTK_LABEL(w.status))) == "没有可复制的日志");
+    auto retained = gtk_clipboard_wait_for_text(clip);
+    assert(retained && string(retained) == "keep");
+    g_free(retained);
+    gtk_entry_set_text(GTK_ENTRY(w.filter), "");
     w.switchPage(0);
     pump();
     auto [x, y] = position(w.portBtn);
     auto p = "127.0.0.1:" + to_string(w.client.options.port);
     auto expected = "export http_proxy=http://" + p + " https_proxy=http://" + p +
                     " all_proxy=socks5://" + p;
-    auto clip = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
     auto verifyCopy = [&] {
       auto value = gtk_clipboard_wait_for_text(clip);
       assert(value && value == expected);
@@ -494,7 +580,7 @@ int main(int argc, char **argv) {
     gtk_window_resize(GTK_WINDOW(w.win), width, 600);
     for (int page : {0, 1, 4, 2, 3}) {
       gtk_button_clicked(GTK_BUTTON(w.nav[page]));
-      if (page == 2) gtk_adjustment_set_value(scroll, 0);
+      if (page == 2) gtk_stack_set_visible_child_name(GTK_STACK(w.settingsStack), "general");
       if (page == 3) {
         settle();
         auto logsScroll = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(w.logScroll));
@@ -527,9 +613,14 @@ int main(int argc, char **argv) {
         checkBounds(w.logView, width);
       } else if (page == 2) {
         checkBounds(w.autoConnect, width);
+        gtk_stack_set_visible_child_name(GTK_STACK(w.settingsStack), "network");
+        settle();
+        checkBounds(w.overrideButton, width);
+        gtk_stack_set_visible_child_name(GTK_STACK(w.settingsStack), "protocol");
+        settle();
         checkBounds(w.cos, width);
         assert(gtk_widget_get_allocated_width(w.cos) == gtk_widget_get_allocated_width(w.agent));
-        gtk_adjustment_set_value(scroll, gtk_adjustment_get_upper(scroll));
+        gtk_stack_set_visible_child_name(GTK_STACK(w.settingsStack), "account");
         snapshot(("account-" + to_string(width) + ".png").c_str());
         checkBounds(w.logout, width);
       }
@@ -633,7 +724,7 @@ int main(int argc, char **argv) {
   w.client.matched.clear();
   w.client.options.trojanHosts.reset();
   w.render();
-  gtk_combo_box_set_active(GTK_COMBO_BOX(w.theme), 2);
+  gtk_button_clicked(GTK_BUTTON(w.themeButtons[2]));
   w.switchPage(2);
   for (auto widget : {w.atLogin, w.autoConnect}) {
     gtk_switch_set_active(GTK_SWITCH(widget), true);
@@ -661,6 +752,8 @@ int main(int argc, char **argv) {
   assert(!gtk_switch_get_state(GTK_SWITCH(w.closeOldToggle)));
   w.client.cfg = originalConfig;
   snapshot("settings-check.png");
+  gtk_stack_set_visible_child_name(GTK_STACK(w.settingsStack), "network");
+  checkOverrideEditor(w);
   auto advanced = gtk_widget_get_ancestor(w.advancedFields.at("nameserver"), GTK_TYPE_EXPANDER);
   assert(advanced && w.advancedFields.size() == Network::schema().size());
   gtk_expander_set_expanded(GTK_EXPANDER(advanced), true);
@@ -695,11 +788,14 @@ int main(int argc, char **argv) {
   open.down = 10485760;
   open.rows = {{"a", "files.example:443", "tcp", {"测试节点 A", "Test"}, 10240, 65536},
                {"b", "assets.example:443", "tcp", {"DIRECT"}, 2048, 8192}};
+  open.rows.front().ip = "2001:db8::7";
   auto sampleConnections = [&](double when) {
     open.sampledAt = when;
     w.updateConnections(open);
   };
   sampleConnections(100);
+  assert(gtk_widget_is_sensitive(w.connectionCloseAll) && gtk_widget_is_sensitive(w.connectionReset));
+  assert(string(gtk_label_get_text(GTK_LABEL(w.connectionHint))).find("已暂停") != string::npos);
   auto speedLabel = w.tiles.front().speed;
   auto secondRoot = w.tiles.back().root;
   open.rows[0].down += 204800;
@@ -734,14 +830,21 @@ int main(int argc, char **argv) {
   auto rows = gtk_container_get_children(GTK_CONTAINER(w.connectionRows));
   assert(g_list_length(rows) == 1);
   g_list_free(rows);
+  gtk_entry_set_text(GTK_ENTRY(w.connectionSearch), "2001:DB8::7");
+  assert(w.tiles.size() == 1 && w.tiles.front().id == "a");
   gtk_entry_set_text(GTK_ENTRY(w.connectionSearch), "");
   snapshot("connections-check.png");
   for (int i = 100; i < 131; ++i)
     open.rows.push_back({"c" + to_string(i), "other.example", "tcp", {}, 0, 0});
   sampleConnections(110);
+  settle();
+  auto connectionScroll = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(w.connectionScroll));
+  gtk_adjustment_set_value(connectionScroll, 120);
   open.rows.back().up = 4096;
   sampleConnections(112);
+  assert(gtk_adjustment_get_value(connectionScroll) == 120);
   gtk_button_clicked(GTK_BUTTON(w.connectionNext));
+  assert(gtk_adjustment_get_value(connectionScroll) == 0);
   assert(w.tiles.size() == 3 && w.tiles.back().id == "c130");
   assert(string(gtk_label_get_text(GTK_LABEL(w.tiles.back().speed))).find("2.0 KiB/s") != string::npos);
   open.rows.resize(2);
@@ -770,8 +873,13 @@ int main(int argc, char **argv) {
   assert(summary == gtk_label_get_text(GTK_LABEL(w.connectionSummary)));
   gtk_entry_set_text(GTK_ENTRY(w.connectionSearch), "no-match");
   assert(w.tiles.empty() && w.connectionEmpty);
+  assert(string(gtk_label_get_text(GTK_LABEL(w.connectionMessage))) == "没有匹配的连接");
   gtk_entry_set_text(GTK_ENTRY(w.connectionSearch), "");
   assert(w.tiles.size() == 2 && !w.connectionEmpty);
+  open.rows.clear();
+  sampleConnections(116);
+  assert(!gtk_widget_is_sensitive(w.connectionCloseAll) && gtk_widget_is_sensitive(w.connectionReset));
+  assert(string(gtk_label_get_text(GTK_LABEL(w.connectionMessage))) == "暂无活动连接");
   w.switchPage(2);
   settle();
   assert(w.activeConnections.rows.empty());

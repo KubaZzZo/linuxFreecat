@@ -28,6 +28,43 @@ struct Client {
   double fraction = 0;
   time_t due = 0;
   Options options;
+  // Saved intent survives a failed check. options.overrides describes only
+  // the last accepted runtime, including during rollback and relay reloads.
+  string overrideWarning;
+  Overrides savedOverrides() const {
+    return Overrides::read(field(settings.get(), "overrides"));
+  }
+  Catalog subscriptionCatalog() const {
+    Catalog result;
+    auto base = options;
+    base.overrides.reset();
+    if (fs::exists(raw)) runtimeYaml(readFile(raw), base, secret, {}, &result);
+    return result;
+  }
+  void configureOverrides(const Overrides &draft) {
+    auto catalog = subscriptionCatalog();
+    draft.validate(catalog.nodes, catalog.groups);
+    auto old = own(json_object_get(field(settings.get(), "overrides")));
+    auto replace = [&](J value) {
+      if (value) json_object_object_add(settings.get(), "overrides", json_object_get(value));
+      else json_object_object_del(settings.get(), "overrides");
+    };
+    auto value = draft.empty() ? Json{} : draft.json();
+    replace(value.get());
+    try {
+      if (fs::exists(raw)) apply(options);
+      else {
+        persist();
+        overrideWarning.clear();
+      }
+    } catch (...) {
+      replace(old.get());
+      throw;
+    }
+    // Once committed, the recovery copy may still contain a removed password.
+    error_code ec;
+    fs::remove(run.string() + ".previous", ec);
+  }
   bool externalSnapshot = false;
   fs::path verifiedPath = data / "verified-route.json";
   fs::path fallbackFile;
@@ -715,6 +752,8 @@ struct Client {
     bool update = !source.empty();
     if (!update)
       source = readFile(raw);
+    // Geo bootstrap and automatic route selection use subscription nodes only.
+    next.overrides.reset();
     string yaml;
     Catalog catalog;
     try {
@@ -733,13 +772,30 @@ struct Client {
       if (!problem.empty()) throw Error(problem);
     }
     auto tmp = data / "candidate.yaml";
-    save(tmp, yaml);
-    try {
-      command({binary, "-t", "-d", data, "-f", tmp});
-    } catch (const Error &) {
-      fs::remove(tmp);
-      throw InvalidProfile("内核配置检查失败，未替换订阅");
+    auto check = [&](const string &payload) {
+      save(tmp, payload);
+      try {
+        command({binary, "-t", "-d", data, "-f", tmp});
+      } catch (const Error &) {
+        fs::remove(tmp);
+        throw InvalidProfile("Mihomo -t 配置检查失败");
+      }
+    };
+    string warning;
+    if (field(settings.get(), "overrides")) {
+      try {
+        next.overrides = make_shared<Overrides>(savedOverrides());
+        Catalog merged;
+        auto candidate = runtimeYaml(source, next, secret, {}, &merged);
+        check(candidate);
+        yaml = move(candidate);
+        catalog = move(merged);
+      } catch (const Error &e) {
+        next.overrides.reset();
+        warning = string("自定义覆写未生效，已回退到订阅 · ") + e.what();
+      }
     }
+    if (!next.overrides) check(yaml);
     auto staged = data / "candidate.raw";
     auto marker = data / "pending-update";
     auto previous = options;
@@ -794,6 +850,9 @@ struct Client {
       throw;
     }
     matched = move(catalog.matched);
+    if (selectionWarning == overrideWarning) selectionWarning.clear();
+    overrideWarning = move(warning);
+    if (!overrideWarning.empty()) selectionWarning = overrideWarning;
     if (update || requireSelection) resumedRoute = false;
     if (verified) rememberRoute(groups.at(routeGroup(next.mode, matched)).current);
     relayGroup.clear();
@@ -925,7 +984,7 @@ public:
       preferred = host;
       try {
         // Skip a reload only when both disk copies match the running profile.
-        if (pid && relayGroup.empty() && !externalSnapshot && fallbackFile.empty() &&
+        if (pid && relayGroup.empty() && overrideWarning.empty() && !externalSnapshot && fallbackFile.empty() &&
             (!automatic() || options.preferOriginal ||
              subscription::VerifiedRoute::load(verifiedPath).valid(routeScope(r.data), time(nullptr))) &&
             readFile(raw) == r.data &&
@@ -1859,6 +1918,7 @@ public:
     Catalog catalog;
     auto rendered = options;
     rendered.provider.clear();
+    rendered.overrides.reset();
     runtimeYaml(readFile(run), rendered, secret, {}, &catalog);
     for (int port : {9090, options.port}) {
       int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -1927,6 +1987,9 @@ public:
     }
     quality = {};
     options.provider.clear();
+    options.overrides.reset();
+    overrideWarning.clear();
+    json_object_object_del(settings.get(), "overrides");
     atomic_store(&coreLog, make_shared<CoreLog>());
     bool incomplete = !logArchive.clear();
     // save() stages every write beside its destination, including backups.

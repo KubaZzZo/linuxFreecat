@@ -2,7 +2,7 @@
 # Inspect a freshly built local package and its corresponding-source assets.
 set -euo pipefail
 export LC_ALL=C
-version=2.5.2
+version=2.6.0
 cd "${1:-dist/$version}"
 arch=$(dpkg --print-architecture)
 deb=freecat_${version}_$arch.deb
@@ -17,6 +17,9 @@ done
 dpkg-deb -x "$deb" "$work"
 tar -xzf "$name.tar.gz" -C "$work"
 tar -xzf "$native" -C "$work"
+for file in usage.md reference.md; do
+  cmp "$work/docs/$file" "$work/usr/share/doc/freecat/docs/$file"
+done
 if find "$work" \( -iname 'geoip.dat' -o -iname 'geoip.metadb' -o -iname 'geosite.dat' \
     -o -iname 'GeoLite2-ASN.mmdb' -o -iname 'ASN.mmdb' \) -print -quit | grep -q .; then
   echo 'Unexpected Geo database in release artifacts' >&2

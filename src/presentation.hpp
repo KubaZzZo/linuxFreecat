@@ -68,6 +68,47 @@ inline GtkWidget *icon(Icon kind, int size = 18) {
   return area;
 }
 
+// The system option shows the same miniature window split between both palettes.
+inline GtkWidget *themePreview(int mode) {
+  auto area = gtk_drawing_area_new();
+  gtk_widget_set_size_request(area, 96, 54);
+  g_signal_connect(area, "draw", G_CALLBACK(+[](GtkWidget *w, cairo_t *cr, gpointer data) -> gboolean {
+    int mode = GPOINTER_TO_INT(data);
+    double width = gtk_widget_get_allocated_width(w);
+    for (int dark = 0; dark < 2; ++dark) {
+      if (mode && mode != dark + 1) continue;
+      cairo_save(cr);
+      if (!mode) {
+        cairo_rectangle(cr, dark * width / 2, 0, width / 2, 54);
+        cairo_clip(cr);
+      }
+      auto rect = [&](double x, double y, double length, double height, unsigned rgb) {
+        cairo_set_source_rgb(cr, (rgb >> 16) / 255., ((rgb >> 8) & 255) / 255., (rgb & 255) / 255.);
+        cairo_set_line_width(cr, height);
+        cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+        cairo_move_to(cr, x + height / 2, y + height / 2);
+        cairo_line_to(cr, x + length - height / 2, y + height / 2);
+        cairo_stroke(cr);
+      };
+      auto muted = dark ? 0x526574 : 0xc0cdd5;
+      auto accent = dark ? 0x66d9bb : 0x0b8673;
+      cairo_set_source_rgb(cr, dark ? .10 : .93, dark ? .14 : .95, dark ? .18 : .97);
+      cairo_paint(cr);
+      double start = width * .30;
+      rect(8, 10, 10, 10, accent);
+      rect(8, 27, start - 15, 4, muted);
+      rect(8, 37, start - 17, 4, muted);
+      rect(start + 5, 11, width * .25, 5, dark ? 0xd4e0e6 : 0x415660);
+      rect(width - 30, 9, 20, 9, accent);
+      rect(start, 24, width - start - 8, 21, dark ? 0x2a3945 : 0xffffff);
+      rect(start + 9, 32, width * .29, 5, accent);
+      cairo_restore(cr);
+    }
+    return TRUE;
+  }), GINT_TO_POINTER(mode));
+  return area;
+}
+
 // Never use formatted text as a controller key.
 struct RouteLabel {
   std::string region, name;

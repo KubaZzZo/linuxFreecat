@@ -10,15 +10,30 @@ import subprocess
 import tempfile
 
 
-def serve(listener, context, password, marker):
+def serve(listener, context, password, marker, chained=False):
     conn, _ = listener.accept()
     conn.settimeout(6)
     with context.wrap_socket(conn, server_side=True) as tls, tls.makefile("rb") as stream:
         host = b"route.invalid"
+        target = (b"\x01" + socket.inet_aton("192.0.2.51") + (1080).to_bytes(2, "big")
+                  if chained else b"\x03" + bytes([len(host)]) + host + b"\x00\x50")
         expected = (hashlib.sha224(password.encode()).hexdigest().encode()
-                    + b"\r\n\x01\x03" + bytes([len(host)]) + host + b"\x00\x50\r\n")
+                    + b"\r\n\x01" + target + b"\r\n")
         if stream.read(len(expected)) != expected:
             raise RuntimeError("Trojan authentication or target mismatch")
+        if chained:
+            # Emulate the exit inside the authenticated subscription tunnel.
+            assert stream.read(1) == b"\x05"
+            assert 2 in stream.read(stream.read(1)[0])
+            tls.sendall(b"\x05\x02")
+            assert stream.read(1) == b"\x01"
+            assert stream.read(stream.read(1)[0]) == b"0012"
+            assert stream.read(stream.read(1)[0]) == b"a'bc: #42"
+            tls.sendall(b"\x01\x00")
+            assert stream.read(4) == b"\x05\x01\x00\x03"
+            assert stream.read(stream.read(1)[0]) == b"www.chatgpt.com"
+            assert stream.read(2) == b"\x00\x50"
+            tls.sendall(b"\x05\x00\x00\x01" + bytes(6))
         if stream.readline(4096) != b"GET /probe HTTP/1.1\r\n":
             raise RuntimeError("Unexpected HTTP request")
         while stream.readline(4096) not in (b"", b"\r\n"):
@@ -99,13 +114,14 @@ rules: ['DST-PORT,{bypass.getsockname()[1]},DIRECT', 'MATCH,Route']
                 break
         else:
             raise RuntimeError("Local client startup failed")
-        with subprocess.Popen(["curl", "-q", "-fsS", "--max-time", "10", "--noproxy", "",
-                               "-x", "http://127.0.0.1:" + port, "http://route.invalid/probe"],
-                              env=env, stdout=subprocess.PIPE) as request:
-            serve(listener, tls, password, marker)
-            body, _ = request.communicate(timeout=12)
-            if request.returncode or body != marker:
-                raise RuntimeError("Missing upstream response")
+        for host in ("www.chatgpt.com", "route.invalid"):
+            with subprocess.Popen(["curl", "-q", "-fsS", "--max-time", "10", "--noproxy", "",
+                                   "-x", "http://127.0.0.1:" + port, f"http://{host}/probe"],
+                                  env=env, stdout=subprocess.PIPE) as request:
+                serve(listener, tls, password, marker, chained=host == "www.chatgpt.com")
+                body, _ = request.communicate(timeout=12)
+                if request.returncode or body != marker:
+                    raise RuntimeError("Missing upstream response")
         client.communicate(b"done\n", timeout=10)
         if client.returncode:
             raise RuntimeError("Client failed to stop")

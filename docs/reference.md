@@ -9,7 +9,7 @@
 | 概览 | 查看套餐用量、到期日和最近 60 秒的网速，切换系统代理、TUN 和代理模式 |
 | 节点 | 搜索节点、查看协议、单点或整组测速、按延迟排序 |
 | 连接 | 查看目标、转发路径、实时速率与累计流量，搜索或关闭单条连接 |
-| 设置 | 启用自动选线、重新优选节点、诊断网络，调整端口与主题，更新内核和 Geo 数据 |
+| 设置 | 启用自动选线、重新优选节点、诊断网络，[配置自定义节点与域名规则](usage.md#自定义覆写)，调整端口与主题，更新内核和 Geo 数据 |
 | 日志 | 搜索、暂停滚动、复制筛选结果、导出或清空历史日志 |
 
 ## 进阶阅读
@@ -24,7 +24,7 @@
 - 再次打开会恢复登录态并自动启动内核，有本地订阅时先加载节点再同步。系统代理和 TUN 仍需按需开启。概览页的模式、系统代理与 TUN 会立即应用。端口或局域网设置需在设置页点击「应用」。开启局域网会开放未认证代理，仅在可信网络使用。策略组支持测速，选择器组可以切换节点。
 - 默认混合端口 7890。Mihomo 的控制器仅监听 127.0.0.1:9090，使用随机密钥。默认关闭窗口会退出程序。在「设置 → 启动与连接」勾选「关闭窗口时收至托盘」后，关闭窗口会保留连接，托盘不可用时最小化到任务栏。可在设置中点击「退出程序」，或在托盘菜单选择「退出自由猫」。断开或正常退出时，客户端会逐项恢复接管前的系统代理设置，保留运行期间手动修改的值。快照只保存在内存中，强制结束进程后请检查系统代理。GNOME 需要 gsettings，KDE 需要同版本的 kreadconfig 和 kwriteconfig（5 或 6）。
 - 使用 COS 公布的 HTTPS 域名及原始订阅地址，不跳过证书检查。遇到访问控制拒绝时请联系服务商。订阅下载默认使用 `freecatencua/v`，按 Mirage 兼容格式解密后校验 YAML。已有设置优先，升级后可在设置的「订阅 UA」中切换，普通订阅可填 `FlClash`。拒绝访问或解密失败时不会自动切换 UA。默认 24 小时刷新，可由订阅响应调整。密码只在当前进程中用于 401 重登一次，重启后登录失效请退出账号再登录。
-- 沿用 XDG 路径 ~/.config/freecat-linux 和 ~/.local/share/freecat-linux。登录令牌和订阅包含敏感信息，请勿分享。确认退出账号后会断开代理，移除令牌、订阅 YAML、收藏、最近使用和选线记录。退出程序会保留登录状态。
+- 沿用 XDG 路径 ~/.config/freecat-linux 和 ~/.local/share/freecat-linux。登录令牌和订阅包含敏感信息，请勿分享。确认退出账号后会断开代理，移除令牌、订阅 YAML、自定义覆写、收藏、最近使用和选线记录。退出程序会保留登录状态。
 - 登录状态下运行 `freecat --connect-tun-and-proxy` 可在本次启动时同时启用 TUN 和系统代理。后续普通启动沿用原有自动连接设置。
 - TUN 默认关闭。需要 /dev/net/tun 和管理员授予内核 cap_net_admin 能力。只对已核验、限制可执行用户的受信任内核授权。若管理员将其安装在 /usr/local/bin/mihomo，可执行 sudo setcap cap_net_admin,cap_net_bind_service=+ep /usr/local/bin/mihomo。请勿用 root 启动图形界面。
 
@@ -219,7 +219,7 @@ sudo apt install build-essential pkg-config libgtk-3-dev libayatana-appindicator
 make freecat tests
 ./build/tests
 ./build/freecat
-# 可选，生成 Debian 安装包和源码包，输出到 dist/2.5.2/
+# 可选，生成 Debian 安装包和源码包，输出到 dist/2.6.0/
 sudo apt install git curl python3
 make package
 bash tests/package.sh
@@ -233,7 +233,7 @@ Debian 包构建需要获取 Mihomo、源码、工具链和 Go 模块，无需�
 
 打包脚本会从提交 `af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0` 导出源码，恢复官方构建时嵌入的 CA 证书集合，收集 Go 模块源码和含源码的 MetaCubeX Go 1.26.12 工具链。构建需要可执行的 Linux 临时目录，建议预留 6 GiB，可用 `TMPDIR` 指定。脚本会解开新生成的源码包，在空缓存中重建内核。只有重建产物与包内内核逐字节一致，才会继续生成 deb。
 
-发布时请将 `Mihomo-v1.19.35-linux-amd64-source.tar.gz` 和同名 `.sha256` 文件与 amd64 安装包、FreeCat 源码及其校验文件一并上传到 [v2.5.2 Release](https://github.com/KubaZzZo/linuxFreecat/releases/tag/v2.5.2)。获取这两个文件后，可在 Linux amd64 下离线复核。
+发布时请将 `Mihomo-v1.19.35-linux-amd64-source.tar.gz` 和同名 `.sha256` 文件与 amd64 安装包、FreeCat 源码及其校验文件一并上传到对应版本的 [GitHub Release](https://github.com/KubaZzZo/linuxFreecat/releases)。获取这两个文件后，可在 Linux amd64 下离线复核。
 
 ```sh
 sha256sum -c Mihomo-v1.19.35-linux-amd64-source.tar.gz.sha256
@@ -267,7 +267,7 @@ bash scripts/test-wsl.sh --cached --trust-bundled --strict
 
 ### 离线 Trojan 链路
 
-安装 Python 3、OpenSSL、curl 并准备本地 Mihomo，确保控制器端口 9090 空闲。在仓库根目录运行 `make tests && python3 tests/local-route.py`。测试会在临时目录生成证书和模拟订阅，先验证客户端重启后恢复选择、旧连接清理保留独立直连，再用模拟延迟验证首轮失败后重启内核可选中第三个候选，再经过真实 Mihomo 策略组访问本机模拟上游，校验 TLS、Trojan 请求目标和随机响应。测试不使用真实账号，也不验证服务商节点的可达性。
+安装 Python 3、OpenSSL、curl 并准备本地 Mihomo，确保控制器端口 9090 空闲。在仓库根目录运行 `make tests && python3 tests/local-route.py`。测试会在临时目录生成证书和模拟订阅，先验证客户端重启后恢复选择、旧连接清理保留独立直连，再用模拟延迟验证首轮失败后重启内核可选中第三个候选，再经过真实 Mihomo 策略组访问本机模拟上游，校验 TLS、Trojan 请求目标和随机响应。测试还会在模拟订阅隧道中校验指定域名的 SOCKS5 认证与目标地址，并验证其他域名仍使用原订阅节点。测试不使用真实账号，也不验证服务商节点的可达性。
 
 ### 隔离 TUN 与 DNS 测试
 

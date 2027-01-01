@@ -58,12 +58,20 @@ string readFile(fs::path path) {
 }
 void save(fs::path path, const string &s) {
   auto tmp = path.string() + ".new";
-  ofstream out(tmp, ios::binary);
-  out << s;
-  out.close();
-  if (!out)
+  // Protect credentials from the first write, even with a permissive umask.
+  int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_TRUNC, 0600);
+  if (fd < 0) throw Error("写入文件失败");
+  bool ok = fchmod(fd, 0600) == 0;
+  for (size_t pos = 0; ok && pos < s.size();) {
+    auto written = write(fd, s.data() + pos, s.size() - pos);
+    if (written < 0 && errno == EINTR) continue;
+    if (written <= 0) ok = false;
+    else pos += written;
+  }
+  if (close(fd) || !ok || rename(tmp.c_str(), path.c_str())) {
+    unlink(tmp.c_str());
     throw Error("写入文件失败");
-  fs::rename(tmp, path);
+  }
 }
 string command(vector<string> args) {
   vector<char *> argv;

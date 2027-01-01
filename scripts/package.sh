@@ -3,7 +3,7 @@ set -eu
 umask 022
 cd "$(dirname "$0")/.."
 arch=$(dpkg --print-architecture)
-version=2.5.2
+version=2.6.0
 dir="dist/$version"
 mkdir -p "$dir"
 out="$dir/freecat_${version}_${arch}.deb"
@@ -59,6 +59,8 @@ strip "$stage/usr/bin/freecat"
 install -Dm644 assets/freecat.desktop "$stage/usr/share/applications/freecat.desktop"
 install -Dm644 assets/freecat.svg "$stage/usr/share/icons/hicolor/scalable/apps/freecat.svg"
 install -Dm644 README.md "$stage/usr/share/doc/freecat/README.md"
+install -d "$stage/usr/share/doc/freecat/docs"
+install -m644 docs/usage.md docs/reference.md docs/overview.png docs/dark.png "$stage/usr/share/doc/freecat/docs/"
 mkdir "$stage/DEBIAN"
 cat > "$stage/DEBIAN/control" <<EOF
 Package: freecat
@@ -75,5 +77,5 @@ dpkg-deb --root-owner-group -Zgzip --build "$stage" "$out"
 dpkg-deb --contents "$out"
 (cd "$dir" && sha256sum "${out##*/}" > "${out##*/}.sha256")
 source="FreeCat-native-source-${version}.tar.gz"
-tar czf "$dir/$source" Makefile README.md .gitignore src/*.hpp src/freecat.cpp tests/*.cpp tests/local-route.py tests/local-tun.py tests/inspect-profile.py tests/route-speed.py tests/geo-bootstrap.py tests/package.sh assets/freecat.desktop assets/freecat.svg scripts/package.sh scripts/test-wsl.sh scripts/mihomo-source.sh scripts/rebuild-mihomo.sh scripts/mihomo-notices.py scripts/mihomo-credits.txt docs/overview.png docs/dark.png
+tar czf "$dir/$source" Makefile README.md .gitignore src/*.hpp src/freecat.cpp tests/*.cpp tests/local-route.py tests/local-tun.py tests/inspect-profile.py tests/route-speed.py tests/geo-bootstrap.py tests/package.sh assets/freecat.desktop assets/freecat.svg scripts/package.sh scripts/test-wsl.sh scripts/mihomo-source.sh scripts/rebuild-mihomo.sh scripts/mihomo-notices.py scripts/mihomo-credits.txt docs/usage.md docs/reference.md docs/overview.png docs/dark.png
 (cd "$dir" && sha256sum "$source" > "$source.sha256")

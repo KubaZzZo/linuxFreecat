@@ -1,5 +1,6 @@
 #pragma once
 #include "network.hpp"
+#include "overrides.hpp"
 #include <array>
 #include <string_view>
 
@@ -15,16 +16,8 @@ struct Options {
   string fallbackVersion; // Digest of an explicitly supplied fallback YAML.
   string provider;
   Network net;
+  shared_ptr<const Overrides> overrides;
 };
-const string relayName = "WSL · Windows FreeCat (7892)";
-// Keep metadata entries in the original YAML so group references stay valid.
-inline bool subscriptionNotice(const string &name) {
-  for (auto prefix : {"剩余流量：", "剩余流量:", "距离下次重置剩余：",
-                      "距离下次重置剩余:", "套餐到期：", "套餐到期:",
-                      "🏠 网址：", "🪧 提示："})
-    if (name.rfind(prefix, 0) == 0) return true;
-  return false;
-}
 struct Catalog {
   set<string> nodes, groups, providers;
   set<string> geo;
@@ -353,6 +346,13 @@ string ProfileYaml::render(const Options &o, const string &secret, const string 
   }
   if (!o.provider.empty() && !catalog.providers.insert("FreeCat-local").second)
     throw Error("订阅已占用 FreeCat-local");
+  if (o.overrides) {
+    o.overrides->validate(catalog.nodes, catalog.groups);
+    for (const auto &p : o.overrides->proxies) {
+      catalog.nodes.insert(p.name);
+      catalog.endpoints[p.name] = p.type + '\0' + p.server + '\0' + to_string(p.port) + '\0';
+    }
+  }
   if (expected) *expected = catalog;
   if (!relayGroup.empty() && !selected)
     throw Error("请先选择手动策略组");
@@ -437,6 +437,68 @@ string ProfileYaml::render(const Options &o, const string &secret, const string 
     removeKey(parent, key);
     prop(parent, key, setting);
   };
+  if (o.overrides && !o.overrides->empty()) {
+    // Replace the top-level sequence only. Its old contents can be aliased
+    // elsewhere in the subscription. Keep node IDs across libyaml allocations.
+    auto extend = [&](const string &key, const vector<int> &extra, bool prepend) {
+      if (extra.empty()) return;
+      int old = value(1, key);
+      int seq = yaml_document_add_sequence(&document, (yaml_char_t *)YAML_SEQ_TAG, YAML_BLOCK_SEQUENCE_STYLE);
+      if (prepend) for (int id : extra) yaml_document_append_sequence_item(&document, seq, id);
+      if (old) {
+        auto items = n(old)->data.sequence.items;
+        for (auto i = items.start; i != items.top; ++i) yaml_document_append_sequence_item(&document, seq, *i);
+      }
+      if (!prepend) for (int id : extra) yaml_document_append_sequence_item(&document, seq, id);
+      removeKey(1, key);
+      yaml_document_append_mapping_pair(&document, 1, keyNode(key), seq);
+    };
+    vector<int> proxies, rules;
+    for (const auto &p : o.overrides->proxies) {
+      int id = yaml_document_add_mapping(&document, (yaml_char_t *)YAML_MAP_TAG, YAML_BLOCK_MAPPING_STYLE);
+      auto put = [&](const string &key, const string &v) {
+        if (!v.empty()) yaml_document_append_mapping_pair(&document, id, keyNode(key), stringNode(v));
+      };
+      put("name", p.name);
+      put("type", p.type);
+      put("server", p.server);
+      prop(id, "port", to_string(p.port));
+      // Without UDP support Mihomo would send QUIC to a later rule.
+      prop(id, "udp", "true");
+      put("username", p.username);
+      put("password", p.password);
+      put("dialer-proxy", p.dialer);
+      proxies.push_back(id);
+    }
+    for (const auto &r : o.overrides->rules) rules.push_back(stringNode(r.text()));
+    extend("proxies", proxies, false);
+    extend("rules", rules, true);
+    // A subscription group used as a dialer must never select its own exit.
+    if (auto groups = n(value(1, "proxy-groups")); groups && !proxies.empty()) {
+      string exclude;
+      for (const auto &p : o.overrides->proxies) {
+        auto escaped = g_regex_escape_string(p.name.c_str(), -1);
+        if (!exclude.empty()) exclude += '|';
+        for (auto c : string(escaped)) {
+          if (c == '`') exclude += "\\x60";
+          else exclude += c;
+        }
+        g_free(escaped);
+      }
+      auto items = groups->data.sequence.items;
+      for (auto i = items.start; i != items.top; ++i) {
+        auto enabled = [&](const char *key) {
+          return !g_ascii_strcasecmp(text(n(value(*i, key))).c_str(), "true");
+        };
+        if (!enabled("include-all") && !enabled("include-all-proxies")) continue;
+        auto filter = text(n(value(*i, "exclude-filter")));
+        if (!filter.empty()) filter += '`';
+        filter += "^(?:" + exclude + ")$";
+        removeKey(*i, "exclude-filter");
+        yaml_document_append_mapping_pair(&document, *i, keyNode("exclude-filter"), stringNode(filter));
+      }
+    }
+  }
   for (auto key : {"tcp-concurrent", "unified-delay", "ipv6", "find-process-mode"})
     if (!o.net.get(key).empty()) replace(1, key, o.net.get(key));
   if (auto iface = o.net.get("interface-name"); !iface.empty()) {

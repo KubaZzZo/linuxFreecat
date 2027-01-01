@@ -76,6 +76,7 @@ string themeCSS(bool dark) {
  .chip {padding:3px 7px;border-radius:6px;background:@rail;color:@muted;font-size:12px;}
  .region {padding:3px 6px;border-radius:6px;background:@tint;color:@accent;font-size:12px;font-weight:700;}
  .support-actions button {padding:2px 7px;}
+ .settings-tabs button {padding:2px 6px;min-width:0;}
  .filters flowboxchild {padding:0;background:transparent;}
  .filters button.flat {padding:2px 5px;font-size:13px;}
  .danger {color:@bad;border-color:alpha(@bad,0.55);background:transparent;}

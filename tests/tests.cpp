@@ -1,6 +1,64 @@
 #include "client.hpp"
 #include <cassert>
 #include <utility>
+Overrides exampleOverrides() {
+  Overrides result;
+  result.proxies.push_back({"AI固定IP", "socks5", "192.0.2.51", 1080,
+                            "0012", "a'bc: #42", "Test"});
+  for (auto domain : {"chatgpt.com", "openai.com", "oaistatic.com", "oaiusercontent.com"})
+    result.rules.push_back({"DOMAIN-SUFFIX", domain, "AI固定IP"});
+  return result;
+}
+
+void checkOverrides(const string &source) {
+  auto draft = exampleOverrides();
+  draft.rules.push_back({"DOMAIN", "example.org", "Local"});
+  draft.rules.push_back({"DOMAIN-KEYWORD", "example", "Test"});
+  auto decoded = Overrides::read(parse(str(draft.json().get())).get());
+  Options options;
+  options.tun = true;
+  options.overrides = make_shared<Overrides>(decoded);
+  Catalog catalog;
+  ProfileYaml merged(runtimeYaml(source, options, "test", {}, &catalog));
+  assert(catalog.nodes.size() == 2 && catalog.nodes.count("AI固定IP") && catalog.matched.empty());
+  auto top = merged.fields(merged.root);
+  assert(merged.text(merged.fields(top["tun"])["enable"]) == "true");
+  vector<string> names, rules, expected;
+  merged.each(top["proxies"], [&](auto item) {
+    auto fields = merged.fields(item);
+    names.push_back(merged.text(fields["name"]));
+    if (names.back() == "Local") return;
+    assert(merged.text(fields["type"]) == "socks5" && merged.text(fields["server"]) == "192.0.2.51");
+    assert(merged.text(fields["port"]) == "1080" && merged.text(fields["dialer-proxy"]) == "Test");
+    assert(merged.text(fields["username"]) == "0012" && merged.text(fields["password"]) == "a'bc: #42");
+  });
+  assert(names == vector<string>({"Local", "AI固定IP"}));
+  merged.each(top["rules"], [&](auto r) { rules.push_back(merged.text(r)); });
+  for (auto &r : draft.rules) expected.push_back(r.text());
+  expected.push_back("MATCH,Test");
+  assert(rules == expected);
+  auto reject = [&](auto change, string reason) {
+    auto invalid = draft;
+    change(invalid);
+    options.overrides = make_shared<Overrides>(invalid);
+    try { runtimeYaml(source, options, "test"); assert(false); }
+    catch (const Error &e) { assert(string(e.what()).find(reason) != string::npos); }
+  };
+  for (auto name : {"Local", "Test"}) reject([&](auto &d) { d.proxies[0].name = name; }, "重名");
+  reject([](auto &d) { d.proxies.push_back(d.proxies.front()); }, "占用");
+  reject([](auto &d) { d.proxies.front().dialer = "gone"; }, "dialer-proxy");
+  reject([](auto &d) { d.rules.front().target = "gone"; }, "目标不存在");
+  reject([](auto &d) { d.rules.front().value = "a,b"; }, "域名");
+  draft.proxies.front().dialer.clear();
+  draft.rules.resize(1);
+  options.overrides = make_shared<Overrides>(draft);
+  auto provider = runtimeYaml("proxy-providers: {P: {type: file, path: ./a.yaml}}", options, "test");
+  assert(provider.find("dialer-proxy") == string::npos && provider.find("DOMAIN-SUFFIX,chatgpt.com") != string::npos);
+  options.overrides = make_shared<Overrides>();
+  auto empty = runtimeYaml(source, options, "test");
+  options.overrides.reset();
+  assert(empty == runtimeYaml(source, options, "test"));
+}
 void checkDesktopRollback() {
   Desktop desktop;
   map<string, string> values;
@@ -123,6 +181,7 @@ rules: ["MATCH,Test"]
 allow-lan: true
 external-controller: 0.0.0.0:4444
 )";
+  checkOverrides(sample);
   auto geoFor = [](const string &body) {
     Catalog catalog;
     Options legacy;
@@ -771,14 +830,17 @@ dns: {enable: true}
       Client c;
       auto source = "hosts: {check.invalid: 192.0.2.55}\n" + sample;
       c.apply(o, source);
+      c.configureOverrides(exampleOverrides());
       c.start(true);
       c.setTun(true, false);
       assert(c.options.tun && !c.preferTun);
+      assert(c.protocols.count("AI固定IP") && c.overrideWarning.empty());
       cout << "TUN READY" << endl;
       string line;
       getline(cin, line);
       c.setTun(false);
       assert(!c.options.tun && readFile(c.raw) == source);
+      assert(c.protocols.count("AI固定IP") && c.overrideWarning.empty());
       assert(readFile(c.run).find("dns-hijack") == string::npos);
       c.stop();
       return line == "done" ? 0 : 1;
@@ -842,6 +904,11 @@ dns: {enable: true}
       assert(c.quality.recent("本地 🐈 #1", time(nullptr)).size() == 1);
       c.list();
       assert(c.quality.recent("本地 🐈 #1", time(nullptr)).size() == 1);
+      auto chain = exampleOverrides();
+      chain.proxies.front().dialer = "Route";
+      c.configureOverrides(chain);
+      assert(c.overrideWarning.empty() && c.protocols.count("AI固定IP"));
+      assert(c.groups.at("Route").current == "本地 🐈 #1");
       cout << "READY" << endl;
       string line;
       getline(cin, line);
@@ -1043,6 +1110,18 @@ dns: {enable: true}
       restored.logout();
       assert(restored.recentNodes.empty() && restored.favorites.empty());
     }
+    {
+      Client first;
+      first.apply(o, sample);
+      first.configureOverrides(exampleOverrides());
+    }
+    {
+      Client restored;
+      restored.startSession();
+      assert(restored.protocols.count("AI固定IP") && restored.savedOverrides().rules.size() == 4);
+      restored.logout();
+      assert(!field(parse(readFile(data / "settings.json")).get(), "overrides"));
+    }
     save(
         data / "settings.json",
         R"({"custom_hosts":["https://test.example"],"subscribe_user_agent":"FreeCatTest","component_update_days":4,"unknown":42})");
@@ -1155,6 +1234,48 @@ dns: {enable: true}
     assert(num(saved.get(), "unknown") == 42 &&
            val(saved.get(), "subscribe_user_agent") == "FreeCatTest");
     c.startSession();
+    {
+      auto draft = exampleOverrides();
+      auto baseline = readFile(c.run);
+      auto collision = draft;
+      collision.proxies[0].name = "Local";
+      try { c.configureOverrides(collision); assert(false); } catch (const Error &) {}
+      assert(c.savedOverrides().empty() && readFile(c.run) == baseline);
+      c.configureOverrides(draft);
+      assert(c.protocols.count("AI固定IP") && readFile(c.raw) == sample);
+      auto tun = c.options;
+      tun.tun = true;
+      auto check = data / "tun-check.yaml";
+      save(check, runtimeYaml(sample, tun, c.secret));
+      command({c.binary, "-t", "-d", data, "-f", check});
+      fs::remove(check);
+      c.apply(c.options, sample);
+      for (auto path : {c.cfg / "settings.json", c.run, c.raw, data / "runtime_config.yaml.previous"})
+        assert((fs::status(path).permissions() & fs::perms::mask) == fs::perms(0600));
+      auto changed = sample;
+      while (changed.find("Test") != string::npos) changed.replace(changed.find("Test"), 4, "Renamed");
+      c.apply(c.options, changed);
+      assert(!c.protocols.count("AI固定IP") && c.groups.count("Renamed") &&
+             c.overrideWarning.find("dialer-proxy") != string::npos && !c.savedOverrides().empty());
+      c.apply(c.options, sample);
+      assert(c.overrideWarning.empty() && c.protocols.count("AI固定IP"));
+      c.apply(c.options, "proxies: [{name: Local, type: direct}]\n"
+                         "proxy-groups: [{name: Test, type: select, include-all: true}]\n"
+                         "rules: ['MATCH,Test']\n");
+      assert(c.groups.at("Test").names == vector<string>{"Local"});
+      // Mihomo trims rule targets but preserves trailing spaces in proxy names.
+      // This passes the reference check, then fails only the merged -t check.
+      c.apply(c.options, "proxies: [{name: 'space ', type: direct}]\nrules: ['MATCH,DIRECT']\n");
+      c.configureOverrides({{}, {{"DOMAIN", "example.org", "space "}}});
+      assert(c.overrideWarning.find("Mihomo -t") != string::npos && c.pid && !c.options.overrides);
+      assert(readFile(c.run).find("example.org") == string::npos && c.savedOverrides().rules.size() == 1);
+      c.configureOverrides({});
+      c.apply(c.options, sample);
+      c.configureOverrides(draft);
+      c.configureOverrides({});
+      assert(!c.protocols.count("AI固定IP") && readFile(c.run) == baseline && c.savedOverrides().empty());
+      assert(!fs::exists(c.run.string() + ".previous"));
+    }
     auto tunConfig = c.api("/configs");
     assert(ConnectionList::inspect(c.secret, c.pid, data / "geoip.metadb").rss > 0);
     if (fs::exists(data / "geoip.metadb")) {
@@ -1378,6 +1499,7 @@ dns: {enable: true}
     c.resumeSession(false, false);
     assert(c.pid && downloads == 1);
     {
+      c.configureOverrides(exampleOverrides());
       auto pass = exchange(c.password, {});
       auto pending = c.prefetchSubscription();
       pending.wait();
@@ -1386,7 +1508,12 @@ dns: {enable: true}
       auto generation = c.generation;
       c.refresh(&pending);
       assert(c.generation == generation);
-      assert(!pending.valid() && c.refreshRevision == revision + 1 &&
+      assert(c.protocols.count("AI固定IP") && c.overrideWarning.empty());
+      good += "# subscription revision\n";
+      c.refresh();
+      assert(readFile(c.raw) == good && c.protocols.count("AI固定IP") && c.overrideWarning.empty());
+      c.configureOverrides({});
+      assert(!pending.valid() && c.refreshRevision == revision + 2 &&
              c.usedBytes == 3 && c.due - c.lastRefresh == 6 * 3600);
       c.password = pass;
     }

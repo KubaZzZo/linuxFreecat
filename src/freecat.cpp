@@ -161,6 +161,15 @@ W input(W p, string hint, bool fill = false) {
   gtk_entry_set_width_chars(GTK_ENTRY(w), fill ? 6 : 12);
   return w;
 }
+W searchInput(W parent, const char *hint, const string &description, int width = 6) {
+  auto field = add(parent, gtk_search_entry_new(), true);
+  gtk_entry_set_placeholder_text(GTK_ENTRY(field), hint);
+  gtk_entry_set_width_chars(GTK_ENTRY(field), width);
+  atk_object_set_name(gtk_widget_get_accessible(field), hint);
+  gtk_widget_set_tooltip_text(field, (description + " · Ctrl+F 搜索 · Esc 清除").c_str());
+  listen(field, "stop-search", [field] { gtk_entry_set_text(GTK_ENTRY(field), ""); });
+  return field;
+}
 W card(W p) { return style(box(p, false, 10), "card"); }
 void line(W p) {
   style(add(p, gtk_separator_new(GTK_ORIENTATION_HORIZONTAL)), "divider");
@@ -214,6 +223,8 @@ W optionSwitch(W p, bool initial, function<void(bool)> f) {
       GConnectFlags(0));
   return w;
 }
+#include "override-editor.hpp"
+
 // Keep the thread which forks Mihomo alive for PR_SET_PDEATHSIG.
 class Worker {
   mutex lock;
@@ -567,7 +578,10 @@ struct Window {
   W routeStrip, routeName, routeLatency, routeAction, filters, nodeScroll;
   W nodeFilters[6], chooseNode, currentTitle;
   int nodeFilter = 0;
-  W theme, port, lan, cos, hosts, agent, capDetail, autoUpdate, tunPreference;
+  W settingsStack, tunCheck, port, lan, cos, hosts, agent, capDetail, autoUpdate, tunPreference;
+  W overrideSummary, overrideButton;
+  W themeButtons[3];
+  const string themeNames[3] = {"跟随系统", "浅色", "深色"};
   W logView, filter, level, pause, logScroll;
   W nav[5], modes[3], closeOldToggle;
   string pages[5] = {"概览", "节点", "设置", "日志", "连接"};
@@ -653,7 +667,7 @@ struct Window {
   void showLogs() {
     auto view = GTK_TEXT_VIEW(logView);
     auto text = logText();
-    if (text.empty()) text = "暂无匹配的客户端日志";
+    if (text.empty()) text = logs.empty() ? "暂无日志" : "没有匹配的日志";
     if (text == displayedLogs) return;
     displayedLogs = move(text);
     auto buf = gtk_text_view_get_buffer(view);
@@ -766,8 +780,24 @@ struct Window {
       showNodes();
     gtk_stack_set_visible_child_name(GTK_STACK(stack), pages[p].c_str());
   }
+  bool focusSearch() {
+    W field = nullptr;
+    switch (page) {
+    case 1: field = search; break;
+    case 3: field = filter; break;
+    case 4: field = connectionSearch; break;
+    default: return false;
+    }
+    if (!gtk_widget_is_sensitive(field)) return false;
+    gtk_widget_grab_focus(field);
+    gtk_editable_select_region(GTK_EDITABLE(field), 0, -1);
+    return true;
+  }
   void applyTheme() {
-    int index = gtk_combo_box_get_active(GTK_COMBO_BOX(theme));
+    auto preference = val(client.settings.get(), "theme");
+    int index = preference == themeNames[1] ? 1 : preference == themeNames[2] ? 2 : 0;
+    for (int i = 0; i < 3; ++i)
+      mark(themeButtons[i], "active", index == i);
     gboolean prefer = false;
     gchar *name = nullptr;
     g_object_get(gtk_settings_get_default(),
@@ -836,6 +866,8 @@ struct Window {
     if (!o.tun) permissions();
     if (!o.tun && !capable) {
       switchPage(2);
+      gtk_stack_set_visible_child_name(GTK_STACK(settingsStack), "network");
+      gtk_widget_grab_focus(tunCheck);
       toast(gtk_label_get_text(GTK_LABEL(capDetail)), "WARN");
       return;
     }
@@ -1267,7 +1299,6 @@ struct Window {
       style(test, "pill");
       tone(test, quality(d));
       gtk_widget_set_valign(test, GTK_ALIGN_CENTER);
-      if (sort != 2) score(row);
       int points = row.score.second;
       if (points >= 0) {
         string text = to_string(points) + " 分 ›";
@@ -1282,6 +1313,16 @@ struct Window {
   }
   void render() {
     drawing = true;
+    string summary = client.overrideWarning;
+    if (summary.empty()) {
+      try {
+        auto saved = client.savedOverrides();
+        summary = saved.empty() ? "添加 SOCKS5 节点，按域名指定出口" :
+          to_string(saved.proxies.size()) + " 个节点 · " + to_string(saved.rules.size()) + " 条优先规则";
+      } catch (const Error &e) { summary = e.what(); }
+    }
+    caption(overrideSummary, summary);
+    tone(overrideSummary, client.overrideWarning.empty() ? "" : "warn");
     gtk_widget_hide(placeholders);
     gtk_widget_hide(pager);
     auto &c = client;
@@ -1886,9 +1927,7 @@ struct Window {
     auto r = box(p, true, 8);
     group = add(r, gtk_combo_box_text_new(), true);
     fitCombo(group);
-    search = add(r, gtk_search_entry_new(), true);
-    gtk_entry_set_placeholder_text(GTK_ENTRY(search), "搜索节点");
-    gtk_entry_set_width_chars(GTK_ENTRY(search), 10);
+    search = searchInput(r, "搜索节点", "按节点名称或地区搜索", 10);
     sortBy = add(r, gtk_combo_box_text_new());
     choices(sortBy, {"默认顺序", "延迟优先", "评分优先"}, "延迟优先");
     batch = button(r, "整组测速", [this] {
@@ -2272,28 +2311,53 @@ struct Window {
     style(label(parent, "本地节点加入各手动策略组，停用后保留本地副本。"), "small");
   }
   void settings() {
-    auto p = pageBox(2);
-    auto section = [&](string title) {
-      auto c = card(p);
+    auto p = pageBox(2, false);
+    auto tabs = style(add(p, gtk_stack_switcher_new()), "settings-tabs");
+    gtk_box_set_homogeneous(GTK_BOX(tabs), false);
+    settingsStack = add(p, gtk_stack_new(), true);
+    gtk_stack_switcher_set_stack(GTK_STACK_SWITCHER(tabs), GTK_STACK(settingsStack));
+    auto category = [&](const char *id, const char *title) {
+      auto scroll = gtk_scrolled_window_new(nullptr, nullptr);
+      gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+      auto content = style(box(nullptr), "settings-content");
+      gtk_container_add(GTK_CONTAINER(scroll), content);
+      gtk_stack_add_titled(GTK_STACK(settingsStack), scroll, id, title);
+      return content;
+    };
+    auto general = category("general", "常规");
+    auto network = category("network", "网络");
+    auto protocol = category("protocol", "协议与网关");
+    auto components = category("components", "组件");
+    auto accountPage = category("account", "账号与支持");
+    auto section = [](W parent, const char *title) {
+      auto c = card(parent);
       style(label(c, title), "sub");
       return c;
     };
-    auto c = section("外观");
-    theme = add(row(c, "界面主题", "默认跟随 GTK 系统主题"),
-                gtk_combo_box_text_new());
-    choices(theme, {"跟随系统", "浅色", "深色"},
-            val(client.settings.get(), "theme"));
-    listen(theme, "changed", [this] {
-      applyTheme();
-      json_object_object_add(client.settings.get(), "theme",
-                             json_object_new_string(selected(theme).c_str()));
-      try {
-        client.persist();
-      } catch (exception &e) {
-        toast(e.what(), "ERROR");
-      }
-    });
-    c = section("启动与连接");
+    auto c = section(general, "界面主题");
+    auto themes = box(c, true, 10);
+    gtk_box_set_homogeneous(GTK_BOX(themes), true);
+    for (int i = 0; i < 3; ++i) {
+      auto choice = themeButtons[i] = style(add(themes, gtk_button_new(), true), "theme-choice");
+      auto content = box(nullptr, false, 5);
+      gtk_container_add(GTK_CONTAINER(choice), content);
+      add(content, ui::themePreview(i));
+      fixed(content, themeNames[i]);
+      atk_object_set_name(gtk_widget_get_accessible(choice), themeNames[i].c_str());
+      listen(choice, "clicked", [this, i] {
+        auto previous = val(client.settings.get(), "theme");
+        if (previous == themeNames[i]) return;
+        json_object_object_add(client.settings.get(), "theme", json_object_new_string(themeNames[i].c_str()));
+        try {
+          client.persist();
+          applyTheme();
+        } catch (exception &e) {
+          json_object_object_add(client.settings.get(), "theme", json_object_new_string(previous.c_str()));
+          toast(e.what(), "ERROR");
+        }
+      });
+    }
+    c = section(general, "启动与连接");
     auto trayRow = row(c, "关闭窗口时收至托盘", "无托盘时最小化到任务栏");
     closeToTray = optionSwitch(trayRow, client.closeToTray, [this](bool on) {
       if (drawing || job.valid()) return;
@@ -2310,7 +2374,8 @@ struct Window {
       }
       toast(client.closeToTray ? "已启用后台运行，可从托盘或设置退出程序" : "关闭窗口将退出程序");
     });
-    auto toggles = box(c, false, 3);
+    line(c);
+    auto toggles = box(c, false, 10);
     atLogin = optionSwitch(row(toggles, "登录桌面时启动"), client.autostart.enabled(), [this](bool on) {
         try {
           client.autostart.set(on);
@@ -2320,14 +2385,12 @@ struct Window {
           toast(e.what(), "ERROR");
         }
       });
-    autoConnect = optionSwitch(row(toggles, "启动后自动连接"), client.autoConnect, [this](bool on) {
+    line(toggles);
+    autoConnect = optionSwitch(row(toggles, "启动后自动连接", "订阅同步成功后启用系统代理或 TUN"), client.autoConnect, [this](bool on) {
       try { client.autoConnect = on; client.persist(); toast("启动设置已保存"); }
       catch (exception &e) { client.autoConnect = !on; switchState(autoConnect, !on); toast(e.what(), "ERROR"); }
     });
-    style(label(c, "自动连接会在订阅同步成功后启用系统代理或 TUN。"), "small");
-    providerSettings(section("提供者管理"));
-    c = section("网络与端口");
-    advancedSettings(c);
+    c = section(network, "网络与端口");
     auto r = row(c, "混合端口", "HTTP 与 SOCKS 共用端口");
     port =
         style(add(r, gtk_spin_button_new_with_range(1024, 65535, 1)), "mono");
@@ -2343,8 +2406,9 @@ struct Window {
           client.list();
       });
     });
+    line(c);
     r = row(c, "TUN 权限", "需要 /dev/net/tun 和 cap_net_admin");
-    button(r, "重新检测", [this] {
+    tunCheck = button(r, "重新检测", [this] {
       permissions();
       toast(capable ? "已授权" : gtk_label_get_text(GTK_LABEL(capDetail)),
             capable ? "INFO" : "WARN");
@@ -2365,7 +2429,21 @@ struct Window {
       catch (exception &e) { client.closeOld = prev; switchState(closeOldToggle, prev); toast(e.what(), "ERROR"); }
     });
     gtk_widget_set_tooltip_text(closeOldToggle, "可能中断下载和通话。仅清理切换前经过原节点的连接。");
-    c = section("协议与网关");
+    line(c);
+    advancedSettings(c);
+    c = section(network, "自定义覆写");
+    auto overrides = box(c, true, 8);
+    overrideSummary = OverrideEditor::message(overrides, "");
+    gtk_box_set_child_packing(GTK_BOX(overrides), overrideSummary, true, true, 0, GTK_PACK_START);
+    overrideButton = button(overrides, "管理节点与规则", [this] {
+      if (job.valid()) return;
+      try {
+        OverrideEditor editor;
+        if (editor.run(win, client, job))
+          work("保存自定义覆写", [this, draft = move(editor.draft)] { client.configureOverrides(draft); });
+      } catch (const exception &e) { toast(e.what(), "ERROR"); }
+    });
+    c = section(protocol, "网关与订阅");
     auto edit = [&](string k, string hint, string v) {
       auto fields = row(c, k, hint);
       gtk_box_set_homogeneous(GTK_BOX(fields), true);
@@ -2395,6 +2473,7 @@ struct Window {
     gtk_widget_set_tooltip_text(
         diagnose,
         "检查网关、订阅和内核，并通过混合端口访问 Google 与 Cloudflare");
+    c = section(protocol, "线路与测速");
     r = row(c, "下载测速", "按当前规则通过混合端口从 Cloudflare 下载 1 MiB");
     button(r, "开始测速", [this] {
       if (job.valid()) return;
@@ -2446,8 +2525,7 @@ struct Window {
       work(client.relayGroup.empty() ? "启用 Windows 转发" : "恢复订阅线路",
            [this, g] { client.toggleRelay(g); });
     });
-    buildSupport(section("服务与支持"));
-    c = section("组件更新");
+    c = section(components, "组件更新");
     updates = box(c, false, 8);
     auto componentsRow = row(updates, "内核与 Geo 库", "更新后重新启动内核生效");
     button(componentsRow, "更新内核", [this] { update(true); });
@@ -2466,32 +2544,35 @@ struct Window {
       }
     });
     updateStatus = style(label(c, ""), "small");
-    c = section("账号与程序");
-    style(label(c, "退出账号会清除本地订阅、收藏、选线记录和日志。"), "small");
+    providerSettings(section(components, "提供者管理"));
+    c = section(accountPage, "账号与程序");
+    style(label(c, "退出账号会清除本地订阅、自定义覆写、收藏、选线记录和日志。"), "small");
     style(label(c, "退出程序会断开代理并保留登录状态。"), "small");
     auto actions = box(c, true, 8);
     power = button(actions, "启动内核", [this] { powerAction(); });
     logout = style(button(actions, "退出账号", [this] {
-      if (!job.valid() && approve("确认退出账号？\n将断开代理，清除登录信息、本地订阅、选线记录、收藏、最近使用和日志。再次使用需要重新登录。", "退出账号"))
+      if (!job.valid() && approve("确认退出账号？\n将断开代理，清除登录信息、本地订阅、自定义覆写、选线记录、收藏、最近使用和日志。再次使用需要重新登录。", "退出账号"))
         work("退出账号", [this] { client.logout(); });
     }), "danger");
     style(button(actions, "退出程序", [] { quitting = true; }), "danger");
+    buildSupport(section(accountPage, "服务与支持"));
   }
-  W connectionRows, connectionSummary, connectionSearch, connectionPause,
-      connectionPrev, connectionNext, connectionCount;
+  W connectionRows, connectionScroll, connectionSummary, connectionSearch, connectionPause,
+      connectionPrev, connectionNext, connectionCount, connectionCloseAll, connectionReset, connectionHint;
   W connectionStats[4]{};
   ConnectionList activeConnections;
   future<ConnectionList> loadingConnections;
   unsigned long connectionGeneration = 0, loadingGeneration = 0;
   long long nextConnections = 0;
   int connectionOffset = 0;
+  static constexpr int connectionsPerPage = 30;
   static string volume(int64_t bytes) {
     if (bytes < 1024) return to_string(bytes) + " B";
     if (bytes < 1048576) return to_string(bytes / 1024) + " KiB";
     return amount(bytes);
   }
   struct ConnectionTile {
-    string id, target, path;
+    string id, target, ip, path;
     W root, totals, speed;
   };
   vector<ConnectionTile> tiles;
@@ -2501,24 +2582,46 @@ struct Window {
     loadingGeneration = nextConnections = 0;
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(connectionPause), false);
   }
+  void updateConnectionHint() {
+    if (!connectionGeneration) {
+      caption(connectionHint, "");
+      return;
+    }
+    caption(connectionHint, checked(connectionPause) ?
+            "已暂停刷新 · 关闭连接可能中断下载或通话" :
+            "每 2 秒刷新 · 关闭连接可能中断下载或通话");
+  }
+  void setConnectionPage(int start) {
+    connectionOffset = max(0, start);
+    auto scroll = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(connectionScroll));
+    gtk_adjustment_set_value(scroll, 0);
+    drawConnections();
+  }
   void drawConnections() {
     auto query = fold(entry(connectionSearch));
     const auto &rows = activeConnections.rows;
+    gtk_widget_set_sensitive(connectionCloseAll, !rows.empty());
+    gtk_widget_set_sensitive(connectionReset, connectionGeneration != 0);
+    gtk_widget_set_sensitive(connectionPause, activeConnections.sampledAt > 0);
     vector<const Connection *> matches;
-    if (!query.empty())
-      for (const auto &item : rows)
-        if (fold(item.target).find(query) != string::npos) matches.push_back(&item);
+    if (!query.empty()) {
+      for (const auto &item : rows) {
+        if (fold(item.target).find(query) != string::npos ||
+            (!item.ip.empty() && fold(item.ip).find(query) != string::npos))
+          matches.push_back(&item);
+      }
+    }
     auto visible = [&](int i) -> const Connection & {
       return query.empty() ? rows[i] : *matches[i];
     };
-    constexpr int chunk = 30;
     int total = query.empty() ? rows.size() : matches.size();
-    connectionOffset = min(connectionOffset, max(0, total - 1) / chunk * chunk);
+    int lastPage = max(0, total - 1) / connectionsPerPage * connectionsPerPage;
+    connectionOffset = min(connectionOffset, lastPage);
+    int end = min(total, connectionOffset + connectionsPerPage);
     gtk_widget_set_sensitive(connectionPrev, connectionOffset > 0);
-    gtk_widget_set_sensitive(connectionNext, connectionOffset + chunk < total);
+    gtk_widget_set_sensitive(connectionNext, connectionOffset < lastPage);
     caption(connectionCount, total ? to_string(connectionOffset + 1) + "–" +
-            to_string(min(total, connectionOffset + chunk)) + " / " + to_string(total) : "0");
-    int end = min(total, connectionOffset + chunk);
+            to_string(end) + " / " + to_string(total) : "0");
     auto pathFor = [](const Connection &item) {
       string path = item.network;
       for (auto it = item.chain.rbegin(); it != item.chain.rend(); ++it)
@@ -2540,12 +2643,17 @@ struct Window {
         gtk_label_set_xalign(GTK_LABEL(connectionMessage), 0.5);
         gtk_widget_show_all(connectionEmpty);
       }
-      caption(connectionMessage, query.empty() ? "暂无活动连接" : "没有匹配的连接");
+      if (!connectionGeneration)
+        caption(connectionMessage, "启动内核后查看活动连接");
+      else if (!activeConnections.sampledAt)
+        caption(connectionMessage, "等待读取连接列表");
+      else
+        caption(connectionMessage, query.empty() ? "暂无活动连接" : "没有匹配的连接");
       return;
     }
     if (connectionEmpty) {
       gtk_widget_destroy(connectionEmpty);
-      connectionEmpty = nullptr;
+      connectionEmpty = connectionMessage = nullptr;
     }
     // Both pages are sorted by ID. Keep surviving rows and insert only newcomers.
     for (int i = connectionOffset; i < end; ++i) {
@@ -2558,7 +2666,7 @@ struct Window {
         at = tiles.erase(at);
       }
       if (at != tiles.end() && at->id == item.id) {
-        if (at->target == item.target && at->path == path) continue;
+        if (at->target == item.target && at->ip == item.ip && at->path == path) continue;
         gtk_widget_destroy(at->root);
         at = tiles.erase(at);
       }
@@ -2566,11 +2674,14 @@ struct Window {
       if (at != tiles.end()) gtk_box_reorder_child(GTK_BOX(connectionRows), tile, pos);
       auto details = add(tile, box(nullptr, false, 4), true);
       auto target = style(label(details, item.target), "sub");
-      gtk_widget_set_tooltip_text(target, item.target.c_str());
+      string tip = item.target;
+      if (!item.ip.empty() && tip.find(item.ip) == string::npos)
+        tip += "\n目标 IP · " + item.ip;
+      gtk_widget_set_tooltip_text(target, tip.c_str());
       auto route = style(label(details, path), "small");
       gtk_widget_set_tooltip_text(route, path.c_str());
       auto stats = box(tile, false, 4);
-      tiles.insert(at, ConnectionTile{item.id, item.target, path, tile,
+      tiles.insert(at, ConnectionTile{item.id, item.target, item.ip, path, tile,
                    style(fixed(stats, ""), "mono"), style(fixed(stats, ""), "small")});
       auto close = button(tile, "关闭", [this, id = item.id, version = connectionGeneration] {
         if (job.valid() || version != client.generation || !client.pid) return;
@@ -2603,24 +2714,18 @@ struct Window {
     drawConnections();
   }
   void pollConnections() {
-    if (connectionGeneration != client.generation || !client.pid || page != 4) {
-      if (connectionGeneration) {
-        activeConnections = {};
-        for (auto metric : connectionStats) caption(metric, "—");
-        connectionGeneration = 0;
-        connectionOffset = 0;
-        drawConnections();
-      }
+    auto generation = page == 4 && client.pid ? client.generation : 0;
+    if (connectionGeneration != generation) {
+      connectionGeneration = generation;
+      activeConnections = {};
+      for (auto metric : connectionStats) caption(metric, "—");
       nextConnections = loadingGeneration = 0;
-      if (page != 4) return;
-      if (!client.pid) {
-        caption(connectionSummary, "启动内核后查看活动连接");
-        return;
-      }
-      connectionGeneration = client.generation;
       gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(connectionPause), false);
-      caption(connectionSummary, "正在读取活动连接…");
+      caption(connectionSummary, generation ? "正在读取活动连接…" : "活动连接");
+      updateConnectionHint();
+      setConnectionPage(0);
     }
+    if (!generation) return;
     if (loadingConnections.valid()) {
       if (loadingConnections.wait_for(0ms) != future_status::ready) return;
       bool accept = loadingGeneration == connectionGeneration && !checked(connectionPause);
@@ -2628,7 +2733,8 @@ struct Window {
         auto list = loadingConnections.get();
         if (accept) updateConnections(move(list));
       } catch (const exception &) {
-        if (accept) caption(connectionSummary, "读取失败，稍后重试 · 列表为上次结果");
+        if (accept) caption(connectionSummary, activeConnections.sampledAt ?
+            "读取失败，稍后重试 · 列表为上次结果" : "读取失败，稍后重试");
       }
     }
     if (!gtk_widget_get_visible(win) || checked(connectionPause) ||
@@ -2640,14 +2746,14 @@ struct Window {
   void connectionPage() {
     auto p = pageBox(4, false);
     auto head = box(p, true, 6);
-    connectionSummary = style(label(head, "启动内核后查看活动连接", true), "sub");
-    button(head, "关闭全部", [this] {
-      if (client.pid && approve("关闭全部活动连接？下载和通话会中断。")) {
+    connectionSummary = style(label(head, "活动连接", true), "sub");
+    connectionCloseAll = button(head, "关闭全部", [this] {
+      if (client.pid && approve("关闭全部活动连接？\n搜索范围外的连接也会关闭，下载和通话会中断。")) {
         refreshAfterClose();
         work("关闭全部连接", [this] { client.api("/connections", "DELETE"); });
       }
     });
-    button(head, "重置连接", [this] {
+    connectionReset = button(head, "重置连接", [this] {
       if (client.pid && approve("重启内核并恢复当前代理模式？现有连接会中断。"))
         work("重置连接", [this] { client.resetConnections(); });
     });
@@ -2660,25 +2766,26 @@ struct Window {
       connectionStats[i] = style(label(m, "—"), "sub");
     }
     auto controls = box(p, true, 8);
-    connectionSearch = input(controls, "搜索域名或 IP", true);
-    listen(connectionSearch, "changed", [this] { connectionOffset = 0; drawConnections(); });
+    connectionSearch = searchInput(controls, "搜索域名或 IP", "按域名或目标 IP 搜索");
+    listen(connectionSearch, "changed", [this] { setConnectionPage(0); });
     connectionPause = add(controls, gtk_check_button_new_with_label("暂停刷新"));
-    listen(connectionPause, "toggled", [this] { loadingGeneration = nextConnections = 0; });
+    listen(connectionPause, "toggled", [this] {
+      loadingGeneration = nextConnections = 0;
+      updateConnectionHint();
+    });
     connectionPrev = button(controls, "上一页", [this] {
-      connectionOffset = max(0, connectionOffset - 30);
-      drawConnections();
+      setConnectionPage(connectionOffset - connectionsPerPage);
     });
     connectionCount = fixed(controls, "0", "small");
     connectionNext = button(controls, "下一页", [this] {
-      connectionOffset += 30;
-      drawConnections();
+      setConnectionPage(connectionOffset + connectionsPerPage);
     });
-    auto scroll = add(p, gtk_scrolled_window_new(nullptr, nullptr), true);
-    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    connectionScroll = add(p, gtk_scrolled_window_new(nullptr, nullptr), true);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(connectionScroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
     connectionRows = box(nullptr, false, 8);
     gtk_widget_set_margin_end(connectionRows, 10);
-    gtk_container_add(GTK_CONTAINER(scroll), connectionRows);
-    style(label(p, "每 2 秒刷新 · 关闭单条连接可能中断下载或通话"), "small");
+    gtk_container_add(GTK_CONTAINER(connectionScroll), connectionRows);
+    connectionHint = style(label(p, ""), "small");
     drawConnections();
   }
   void exportLogs() {
@@ -2703,12 +2810,12 @@ struct Window {
     auto p = pageBox(3, false), r = style(box(p, true, 6), "support-actions");
     level = add(r, gtk_combo_box_text_new());
     choices(level, {"全部", "INFO", "WARN", "ERROR", "内核"}, "全部");
-    filter = input(r, "搜索日志", true);
-    gtk_widget_set_tooltip_text(filter, "搜索客户端和内核日志");
+    filter = searchInput(r, "搜索日志", "搜索客户端和内核日志");
     pause = add(r, gtk_check_button_new_with_label("暂停滚动"));
     button(r, "复制", [this] {
-      copyText(logText());
-      caption(status, "日志已复制");
+      auto text = logText();
+      if (!text.empty()) copyText(text);
+      caption(status, text.empty() ? "没有可复制的日志" : "日志已复制");
       clearAt = time(nullptr) + 4;
     });
     button(r, "导出", [this] { exportLogs(); });
@@ -2751,6 +2858,13 @@ struct Window {
     gtk_window_set_icon_name(GTK_WINDOW(win), "freecat");
     gtk_window_set_default_size(GTK_WINDOW(win), 900, 600);
     gtk_container_set_border_width(GTK_CONTAINER(win), 0);
+    g_signal_connect(win, "key-press-event",
+                     G_CALLBACK(+[](W, GdkEventKey *event, gpointer data) -> gboolean {
+                       if (gdk_keyval_to_lower(event->keyval) != GDK_KEY_f ||
+                           (event->state & gtk_accelerator_get_default_mod_mask()) != GDK_CONTROL_MASK)
+                         return FALSE;
+                       return static_cast<Window *>(data)->focusSearch();
+                     }), this);
     g_signal_connect(win, "delete-event",
                      G_CALLBACK(+[](W, GdkEvent *, gpointer data) -> gboolean {
                        auto self = static_cast<Window *>(data);
