@@ -31,7 +31,7 @@ def serve(listener, context, password, marker, chained=False):
             assert stream.read(stream.read(1)[0]) == b"a'bc: #42"
             tls.sendall(b"\x01\x00")
             assert stream.read(4) == b"\x05\x01\x00\x03"
-            assert stream.read(stream.read(1)[0]) == b"www.chatgpt.com"
+            assert stream.read(stream.read(1)[0]) == b"www.example.com"
             assert stream.read(2) == b"\x00\x50"
             tls.sendall(b"\x05\x00\x00\x01" + bytes(6))
         if stream.readline(4096) != b"GET /probe HTTP/1.1\r\n":
@@ -114,11 +114,11 @@ rules: ['DST-PORT,{bypass.getsockname()[1]},DIRECT', 'MATCH,Route']
                 break
         else:
             raise RuntimeError("Local client startup failed")
-        for host in ("www.chatgpt.com", "route.invalid"):
+        for host in ("www.example.com", "route.invalid"):
             with subprocess.Popen(["curl", "-q", "-fsS", "--max-time", "10", "--noproxy", "",
                                    "-x", "http://127.0.0.1:" + port, f"http://{host}/probe"],
                                   env=env, stdout=subprocess.PIPE) as request:
-                serve(listener, tls, password, marker, chained=host == "www.chatgpt.com")
+                serve(listener, tls, password, marker, chained=host == "www.example.com")
                 body, _ = request.communicate(timeout=12)
                 if request.returncode or body != marker:
                     raise RuntimeError("Missing upstream response")

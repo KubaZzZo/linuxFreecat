@@ -30,7 +30,7 @@ static void checkOverrideEditor(Window &w) {
       auto dlg = openDialog("添加节点");
       auto password = namedWidget(dlg, "密码");
       assert(password && !gtk_entry_get_visibility(GTK_ENTRY(password)));
-      gtk_entry_set_text(GTK_ENTRY(namedWidget(dlg, "名称")), "AI固定IP");
+      gtk_entry_set_text(GTK_ENTRY(namedWidget(dlg, "名称")), "示例出口");
       gtk_entry_set_text(GTK_ENTRY(namedWidget(dlg, "服务器")), "192.0.2.1");
       gtk_entry_set_text(GTK_ENTRY(namedWidget(dlg, "用户名")), "fixture");
       gtk_entry_set_text(GTK_ENTRY(password), "fixture-password");
@@ -42,16 +42,20 @@ static void checkOverrideEditor(Window &w) {
       return G_SOURCE_REMOVE;
     }, nullptr);
     gtk_button_clicked(GTK_BUTTON(namedWidget(editor, "添加节点")));
-    assert(namedWidget(editor, "AI固定IP", true));
+    assert(namedWidget(editor, "示例出口", true));
     g_idle_add(+[](gpointer) -> gboolean {
       auto dlg = openDialog("添加规则");
-      assert(selected(namedWidget(dlg, "目标节点")) == "AI固定IP");
-      gtk_entry_set_text(GTK_ENTRY(namedWidget(dlg, "域名或关键词")), "chatgpt.com");
+      assert(selected(namedWidget(dlg, "目标节点")) == "示例出口");
+      auto dns = namedWidget(dlg, "加密 DNS 也走目标节点（需开启 DNS 防泄漏）");
+      assert(dns && !checked(dns));
+      gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(dns), true);
+      gtk_entry_set_text(GTK_ENTRY(namedWidget(dlg, "域名或关键词")), "example.com");
       gtk_dialog_response(GTK_DIALOG(dlg), GTK_RESPONSE_OK);
       return G_SOURCE_REMOVE;
     }, nullptr);
     gtk_button_clicked(GTK_BUTTON(namedWidget(editor, "添加规则")));
-    assert(namedWidget(editor, "chatgpt.com", true));
+    assert(namedWidget(editor, "example.com", true));
+    assert(namedWidget(editor, "DOMAIN-SUFFIX → 示例出口 · 含 DNS", true));
     gtk_dialog_response(GTK_DIALOG(editor), GTK_RESPONSE_CANCEL);
     return G_SOURCE_REMOVE;
   }, nullptr);

@@ -3,10 +3,10 @@
 #include <utility>
 Overrides exampleOverrides() {
   Overrides result;
-  result.proxies.push_back({"AI固定IP", "socks5", "192.0.2.51", 1080,
+  result.proxies.push_back({"示例出口", "socks5", "192.0.2.51", 1080,
                             "0012", "a'bc: #42", "Test"});
-  for (auto domain : {"chatgpt.com", "openai.com", "oaistatic.com", "oaiusercontent.com"})
-    result.rules.push_back({"DOMAIN-SUFFIX", domain, "AI固定IP"});
+  for (auto domain : {"example.com", "example.net", "static.example.test", "assets.example.test"})
+    result.rules.push_back({"DOMAIN-SUFFIX", domain, "示例出口"});
   return result;
 }
 
@@ -20,7 +20,7 @@ void checkOverrides(const string &source) {
   options.overrides = make_shared<Overrides>(decoded);
   Catalog catalog;
   ProfileYaml merged(runtimeYaml(source, options, "test", {}, &catalog));
-  assert(catalog.nodes.size() == 2 && catalog.nodes.count("AI固定IP") && catalog.matched.empty());
+  assert(catalog.nodes.size() == 2 && catalog.nodes.count("示例出口") && catalog.matched.empty());
   auto top = merged.fields(merged.root);
   assert(merged.text(merged.fields(top["tun"])["enable"]) == "true");
   vector<string> names, rules, expected;
@@ -32,11 +32,35 @@ void checkOverrides(const string &source) {
     assert(merged.text(fields["port"]) == "1080" && merged.text(fields["dialer-proxy"]) == "Test");
     assert(merged.text(fields["username"]) == "0012" && merged.text(fields["password"]) == "a'bc: #42");
   });
-  assert(names == vector<string>({"Local", "AI固定IP"}));
+  assert(names == vector<string>({"Local", "示例出口"}));
   merged.each(top["rules"], [&](auto r) { rules.push_back(merged.text(r)); });
   for (auto &r : draft.rules) expected.push_back(r.text());
   expected.push_back("MATCH,Test");
   assert(rules == expected);
+  assert(!merged.fields(top["dns"]).count("nameserver-policy"));
+  {
+    auto pinned = draft;
+    for (auto &rule : pinned.rules) rule.dnsViaTarget = rule.target == "示例出口";
+    auto restored = Overrides::read(parse(str(pinned.json().get())).get());
+    assert(restored.rules.front().dnsViaTarget && !restored.rules.back().dnsViaTarget);
+    options.overrides = make_shared<Overrides>(restored);
+    ProfileYaml result(runtimeYaml(source, options, "test"));
+    auto dns = result.fields(result.fields(result.root)["dns"]);
+    auto policy = result.fields(dns["nameserver-policy"]);
+    assert(policy.size() == 4);
+    auto servers = [&](auto node) {
+      vector<string> items;
+      result.each(node, [&](auto item) { items.push_back(result.text(item)); });
+      return items;
+    };
+    auto defaults = servers(dns["nameserver"]);
+    assert(defaults == vector<string>({"https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"}));
+    for (auto &url : defaults) url += "#示例出口";
+    for (const auto &rule : pinned.rules)
+      if (rule.dnsViaTarget) assert(servers(policy.at("+." + rule.value)) == defaults);
+    options.overrides.reset();
+    assert(runtimeYaml(source, options, "test").find("nameserver-policy") == string::npos);
+  }
   auto reject = [&](auto change, string reason) {
     auto invalid = draft;
     change(invalid);
@@ -49,11 +73,17 @@ void checkOverrides(const string &source) {
   reject([](auto &d) { d.proxies.front().dialer = "gone"; }, "dialer-proxy");
   reject([](auto &d) { d.rules.front().target = "gone"; }, "目标不存在");
   reject([](auto &d) { d.rules.front().value = "a,b"; }, "域名");
+  reject([](auto &d) { d.rules.back().dnsViaTarget = true; }, "关键词");
+  reject([](auto &d) { d.rules[4].dnsViaTarget = true; }, "自定义节点");
+  reject([](auto &d) {
+    d.rules[0].dnsViaTarget = true;
+    d.rules.push_back({"DOMAIN-SUFFIX", "EXAMPLE.COM", "示例出口", true});
+  }, "重复的 DNS");
   draft.proxies.front().dialer.clear();
   draft.rules.resize(1);
   options.overrides = make_shared<Overrides>(draft);
   auto provider = runtimeYaml("proxy-providers: {P: {type: file, path: ./a.yaml}}", options, "test");
-  assert(provider.find("dialer-proxy") == string::npos && provider.find("DOMAIN-SUFFIX,chatgpt.com") != string::npos);
+  assert(provider.find("dialer-proxy") == string::npos && provider.find("DOMAIN-SUFFIX,example.com") != string::npos);
   options.overrides = make_shared<Overrides>();
   auto empty = runtimeYaml(source, options, "test");
   options.overrides.reset();
@@ -834,13 +864,13 @@ dns: {enable: true}
       c.start(true);
       c.setTun(true, false);
       assert(c.options.tun && !c.preferTun);
-      assert(c.protocols.count("AI固定IP") && c.overrideWarning.empty());
+      assert(c.protocols.count("示例出口") && c.overrideWarning.empty());
       cout << "TUN READY" << endl;
       string line;
       getline(cin, line);
       c.setTun(false);
       assert(!c.options.tun && readFile(c.raw) == source);
-      assert(c.protocols.count("AI固定IP") && c.overrideWarning.empty());
+      assert(c.protocols.count("示例出口") && c.overrideWarning.empty());
       assert(readFile(c.run).find("dns-hijack") == string::npos);
       c.stop();
       return line == "done" ? 0 : 1;
@@ -907,7 +937,7 @@ dns: {enable: true}
       auto chain = exampleOverrides();
       chain.proxies.front().dialer = "Route";
       c.configureOverrides(chain);
-      assert(c.overrideWarning.empty() && c.protocols.count("AI固定IP"));
+      assert(c.overrideWarning.empty() && c.protocols.count("示例出口"));
       assert(c.groups.at("Route").current == "本地 🐈 #1");
       cout << "READY" << endl;
       string line;
@@ -1118,7 +1148,7 @@ dns: {enable: true}
     {
       Client restored;
       restored.startSession();
-      assert(restored.protocols.count("AI固定IP") && restored.savedOverrides().rules.size() == 4);
+      assert(restored.protocols.count("示例出口") && restored.savedOverrides().rules.size() == 4);
       restored.logout();
       assert(!field(parse(readFile(data / "settings.json")).get(), "overrides"));
     }
@@ -1242,7 +1272,7 @@ dns: {enable: true}
       try { c.configureOverrides(collision); assert(false); } catch (const Error &) {}
       assert(c.savedOverrides().empty() && readFile(c.run) == baseline);
       c.configureOverrides(draft);
-      assert(c.protocols.count("AI固定IP") && readFile(c.raw) == sample);
+      assert(c.protocols.count("示例出口") && readFile(c.raw) == sample);
       auto tun = c.options;
       tun.tun = true;
       auto check = data / "tun-check.yaml";
@@ -1255,10 +1285,10 @@ dns: {enable: true}
       auto changed = sample;
       while (changed.find("Test") != string::npos) changed.replace(changed.find("Test"), 4, "Renamed");
       c.apply(c.options, changed);
-      assert(!c.protocols.count("AI固定IP") && c.groups.count("Renamed") &&
+      assert(!c.protocols.count("示例出口") && c.groups.count("Renamed") &&
              c.overrideWarning.find("dialer-proxy") != string::npos && !c.savedOverrides().empty());
       c.apply(c.options, sample);
-      assert(c.overrideWarning.empty() && c.protocols.count("AI固定IP"));
+      assert(c.overrideWarning.empty() && c.protocols.count("示例出口"));
       c.apply(c.options, "proxies: [{name: Local, type: direct}]\n"
                          "proxy-groups: [{name: Test, type: select, include-all: true}]\n"
                          "rules: ['MATCH,Test']\n");
@@ -1273,7 +1303,7 @@ dns: {enable: true}
       c.apply(c.options, sample);
       c.configureOverrides(draft);
       c.configureOverrides({});
-      assert(!c.protocols.count("AI固定IP") && readFile(c.run) == baseline && c.savedOverrides().empty());
+      assert(!c.protocols.count("示例出口") && readFile(c.run) == baseline && c.savedOverrides().empty());
       assert(!fs::exists(c.run.string() + ".previous"));
     }
     auto tunConfig = c.api("/configs");
@@ -1508,10 +1538,10 @@ dns: {enable: true}
       auto generation = c.generation;
       c.refresh(&pending);
       assert(c.generation == generation);
-      assert(c.protocols.count("AI固定IP") && c.overrideWarning.empty());
+      assert(c.protocols.count("示例出口") && c.overrideWarning.empty());
       good += "# subscription revision\n";
       c.refresh();
-      assert(readFile(c.raw) == good && c.protocols.count("AI固定IP") && c.overrideWarning.empty());
+      assert(readFile(c.raw) == good && c.protocols.count("示例出口") && c.overrideWarning.empty());
       c.configureOverrides({});
       assert(!pending.valid() && c.refreshRevision == revision + 2 &&
              c.usedBytes == 3 && c.due - c.lastRefresh == 6 * 3600);

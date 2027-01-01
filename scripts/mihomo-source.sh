@@ -98,7 +98,7 @@ EOF
   find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > "$work/sums"
   cp "$work/sums" SHA256SUMS
 )
-tar -C "$work" -czf "$work/$name.tar.gz" "$name"
+tar --owner=0 --group=0 --numeric-owner -C "$work" -czf "$work/$name.tar.gz" "$name"
 mkdir "$work/check"
 tar xzf "$work/$name.tar.gz" -C "$work/check"
 bash "$work/check/$name/rebuild.sh"

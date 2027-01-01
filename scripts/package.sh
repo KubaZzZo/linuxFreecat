@@ -3,7 +3,7 @@ set -eu
 umask 022
 cd "$(dirname "$0")/.."
 arch=$(dpkg --print-architecture)
-version=2.6.0
+version=2.7.0
 dir="dist/$version"
 mkdir -p "$dir"
 out="$dir/freecat_${version}_${arch}.deb"
@@ -77,5 +77,5 @@ dpkg-deb --root-owner-group -Zgzip --build "$stage" "$out"
 dpkg-deb --contents "$out"
 (cd "$dir" && sha256sum "${out##*/}" > "${out##*/}.sha256")
 source="FreeCat-native-source-${version}.tar.gz"
-tar czf "$dir/$source" Makefile README.md .gitignore src/*.hpp src/freecat.cpp tests/*.cpp tests/local-route.py tests/local-tun.py tests/inspect-profile.py tests/route-speed.py tests/geo-bootstrap.py tests/package.sh assets/freecat.desktop assets/freecat.svg scripts/package.sh scripts/test-wsl.sh scripts/mihomo-source.sh scripts/rebuild-mihomo.sh scripts/mihomo-notices.py scripts/mihomo-credits.txt docs/usage.md docs/reference.md docs/overview.png docs/dark.png
+tar --owner=0 --group=0 --numeric-owner -czf "$dir/$source" Makefile README.md .gitignore src/*.hpp src/freecat.cpp tests/*.cpp tests/local-route.py tests/local-tun.py tests/inspect-profile.py tests/route-speed.py tests/geo-bootstrap.py tests/package.sh assets/freecat.desktop assets/freecat.svg scripts/package.sh scripts/test-wsl.sh scripts/mihomo-source.sh scripts/rebuild-mihomo.sh scripts/mihomo-notices.py scripts/mihomo-credits.txt docs/usage.md docs/reference.md docs/overview.png docs/dark.png
 (cd "$dir" && sha256sum "$source" > "$source.sha256")

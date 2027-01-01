@@ -81,7 +81,7 @@ struct OverrideEditor {
     auto p = adding ? Overrides::Proxy{} : draft.proxies[index];
     auto dlg = create(dialog, adding ? "添加节点" : "编辑节点", "确定", -1);
     auto body = content(dlg);
-    auto name = edit(body, "名称", p.name, "例如 AI固定IP");
+    auto name = edit(body, "名称", p.name, "例如 示例出口");
     auto type = combo(body, "类型", {"socks5"}, p.type);
     auto server = edit(body, "服务器", p.server, "IP 地址或域名");
     auto port = edit(body, "端口", to_string(p.port));
@@ -112,15 +112,15 @@ struct OverrideEditor {
     auto dlg = create(dialog, adding ? "添加规则" : "编辑规则", "确定", -1);
     auto body = content(dlg);
     auto type = combo(body, "规则类型", {"DOMAIN-SUFFIX", "DOMAIN", "DOMAIN-KEYWORD"}, r.type);
-    auto value = edit(body, "域名或关键词", r.value, "例如 chatgpt.com");
+    auto value = edit(body, "域名或关键词", r.value, "例如 example.com");
     auto target = destination(body, false, r.target);
+    auto dns = add(body, gtk_check_button_new_with_label("加密 DNS 也走目标节点（需开启 DNS 防泄漏）"));
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(dns), r.dnsViaTarget);
     message(body, "DOMAIN-SUFFIX 匹配主域和子域，DOMAIN 只匹配完整域名，DOMAIN-KEYWORD 匹配包含关键词的域名。");
     if (accept(dlg, body, [&] {
-      Overrides::Rule next{selected(type), entry(value), selected(target)};
-      auto targets = catalog.nodes;
-      for (auto &p : draft.proxies) targets.insert(p.name);
+      Overrides::Rule next{selected(type), entry(value), selected(target), checked(dns)};
       if (next.target.empty()) throw Error("请先同步订阅或添加自定义节点");
-      Overrides{{}, {next}}.validate(targets, catalog.groups);
+      Overrides{draft.proxies, {next}}.validate(catalog.nodes, catalog.groups);
       if (adding) draft.rules.push_back(next);
       else draft.rules[index] = next;
     })) refresh();
@@ -148,7 +148,7 @@ struct OverrideEditor {
     if (draft.rules.empty()) message(rules, "尚未添加优先规则");
     for (size_t i = 0; i < draft.rules.size(); ++i) {
       auto &rule = draft.rules[i];
-      auto r = row(rules, rule.value, rule.type + " → " + rule.target);
+      auto r = row(rules, rule.value, rule.type + " → " + rule.target + (rule.dnsViaTarget ? " · 含 DNS" : ""));
       if (i) button(r, "上移", [this, i] {
         swap(draft.rules[i], draft.rules[i - 1]);
         refresh();

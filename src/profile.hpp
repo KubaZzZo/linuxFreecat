@@ -524,6 +524,19 @@ string ProfileYaml::render(const Options &o, const string &secret, const string 
     auto upstream = o.net.list("nameserver");
     if (upstream.empty()) upstream = {"https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"};
     sequence(dns, "nameserver", upstream);
+    // Pin only opted-in DNS queries to their SOCKS5 exit. Keep bootstrap
+    // resolution independent so the dialer can connect without a DNS loop.
+    int policy = 0;
+    if (o.overrides) for (const auto &rule : o.overrides->rules) {
+      if (!rule.dnsViaTarget) continue;
+      if (!policy) {
+        policy = yaml_document_add_mapping(&document, (yaml_char_t *)YAML_MAP_TAG, YAML_BLOCK_MAPPING_STYLE);
+        yaml_document_append_mapping_pair(&document, dns, keyNode("nameserver-policy"), policy);
+      }
+      auto pinned = upstream;
+      for (auto &url : pinned) url += "#" + rule.target;
+      sequence(policy, rule.dnsKey(), pinned);
+    }
     if (o.tun) prop(tun, "strict-route", "true");
   } else if (!o.net.get("dns-mode").empty() || !o.net.get("nameserver").empty()) {
     int dns = value(1, "dns");

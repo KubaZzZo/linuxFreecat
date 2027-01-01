@@ -19,7 +19,9 @@ struct Overrides {
   };
   struct Rule {
     string type = "DOMAIN-SUFFIX", value, target;
+    bool dnsViaTarget = false;
     string text() const { return type + "," + value + "," + target; }
+    string dnsKey() const { return (type == "DOMAIN-SUFFIX" ? "+." : "") + value; }
   };
   vector<Proxy> proxies;
   vector<Rule> rules;
@@ -55,6 +57,7 @@ struct Overrides {
       if (!p.dialer.empty() && (!subscribed(p.dialer) || subscriptionNotice(p.dialer)))
         throw Error("前置代理 dialer-proxy 不存在 · " + p.dialer);
     }
+    set<string> dnsKeys;
     for (auto &r : rules) {
       if (r.type != "DOMAIN" && r.type != "DOMAIN-SUFFIX" && r.type != "DOMAIN-KEYWORD")
         throw Error("不支持的域名规则类型");
@@ -65,6 +68,15 @@ struct Overrides {
         throw Error("规则目标不能含逗号或换行");
       if (!names.count(r.target) && (!subscribed(r.target) || subscriptionNotice(r.target)))
         throw Error("规则目标不存在 · " + r.target);
+      if (r.dnsViaTarget) {
+        if (r.type == "DOMAIN-KEYWORD") throw Error("关键词规则不支持指定 DNS 出口");
+        if (!names.count(r.target)) throw Error("DNS 出口请选择自定义节点");
+        if (r.target.find_first_of("#&=%") != string::npos)
+          throw Error("DNS 出口节点名不能含 #、&、= 或 %");
+        auto key = r.dnsKey();
+        for (auto &c : key) c = g_ascii_tolower(c);
+        if (!dnsKeys.insert(key).second) throw Error("重复的 DNS 策略 · " + r.value);
+      }
     }
   }
 
@@ -85,8 +97,10 @@ struct Overrides {
                               {"username", p.username}, {"password", p.password}, {"dialer-proxy", p.dialer}});
       json_object_object_add(item, "port", json_object_new_int(p.port));
     }
-    for (auto &r : rules)
-      add(entries, {{"type", r.type}, {"value", r.value}, {"target", r.target}});
+    for (auto &r : rules) {
+      auto item = add(entries, {{"type", r.type}, {"value", r.value}, {"target", r.target}});
+      if (r.dnsViaTarget) json_object_object_add(item, "dns-via-target", json_object_new_boolean(true));
+    }
     return result;
   }
   static Overrides read(J root) {
@@ -106,7 +120,9 @@ struct Overrides {
         json_object_get_int(field(p, "port")), val(p, "username"), val(p, "password"), val(p, "dialer-proxy")});
     });
     each("rules", [&](J r) {
-      result.rules.push_back({val(r, "type"), val(r, "value"), val(r, "target")});
+      auto dns = field(r, "dns-via-target");
+      result.rules.push_back({val(r, "type"), val(r, "value"), val(r, "target"),
+                              json_object_is_type(dns, json_type_boolean) && json_object_get_boolean(dns)});
     });
     return result;
   }
